@@ -145,24 +145,42 @@ constinit thread_local size_t g_bytes_since_gc = 0;
 // absolute. Clamped at both ends: a small heap still collects on a floor
 // rather than continuously, and a large one does not let garbage grow
 // without bound between collections.
-constexpr size_t kGcBudgetFloor = 1 * 1024 * 1024;
+// 8 MB: at 1 MB a program with a few MB live (a term rewriter, a parser's state sets) ran a minor every megabyte and a third of what it had just made was
+// still in use each time, so most of the collector's time went into marking cells that would have died a little later (EarleyBoyer: 1244 minors and
+// 0.64 s of them at 1 MB, 192 and 0.43 s at 8 MB). The young garbage it lets pile up is a few MB more at most; code_beautiful's peak is unchanged.
+// 16 MB: a minor's cost is marking what is still young and alive, and that is about the same whether it runs after 8 MB or after 16, so
+// at 8 EarleyBoyer spent 246 ms of 282 minors marking and at 16 it spends 135 ms (its instructions -5 %); code_beautiful's peak goes
+// from 203 to 216 MB.
+// 24 MB (and the cap with it): EarleyBoyer -3% and Splay -3% of instructions against 16, code_beautiful's peak 230 -> 246 MB, Splay's 316 -> 363 MB.
+constexpr size_t kGcBudgetFloor = 24 * 1024 * 1024;
 // 16 MB: with 8 a heap past 64 MB live ran a minor every 8 MB, and in a program that keeps most of what it allocates (a
 // growing tree) each of those marked and promoted nearly everything young anyway; at 16 the splay workload runs 12 % faster
 // for 8 % more peak RSS. Below 128 MB live the cap is not reached and nothing changes.
-constexpr size_t kGcBudgetCap = 16 * 1024 * 1024;
+constexpr size_t kGcBudgetCap = 24 * 1024 * 1024;
 constexpr size_t kLiveShareDivisor = 8;
 thread_local size_t g_gc_budget = kGcBudgetFloor;
 
 size_t gc_budget() { return g_gc_budget; }
 
+// The bytes since the last major are not counted twice per allocation: what the budget counter held is folded into them each time
+// it starts over (Heap::bytes_since_major adds what it holds now), so the allocation paths, the generated code's included, keep one counter.
 void account_bytes(size_t size) {
     g_bytes_since_gc += size;
-    Heap::note_bytes_since_major(size);
     if (g_bytes_since_gc >= gc_budget()) {
+        Heap::note_bytes_since_major(g_bytes_since_gc);
         g_bytes_since_gc = 0;
         Heap::request_gc();
     }
 }
+}
+
+size_t Heap::bytes_since_major() { return bytes_since_major_ + g_bytes_since_gc; }
+
+void Heap::note_major_done(size_t live_bytes) {
+    // (what the budget counter holds now was allocated before this point: it is taken off, to be added back when it is folded in)
+    bytes_since_major_ = 0 - g_bytes_since_gc;
+    live_after_major_ = live_bytes;
+    offheap_since_major_ = 0;
 }
 
 void Heap::retune_budget(size_t live_bytes, size_t root_scan_bytes) {
@@ -183,9 +201,13 @@ void Heap::retune_budget(size_t live_bytes, size_t root_scan_bytes) {
         if (const char* e = std::getenv("QUANTA_GC_BUDGET_DIV")) { const long d = std::atol(e); if (d > 0) return static_cast<size_t>(d); }
         return kLiveShareDivisor;
     }();
+    static const size_t floor = [] {
+        if (const char* e = std::getenv("QUANTA_GC_BUDGET_FLOOR_KB")) { const long kb = std::atol(e); if (kb > 0) return static_cast<size_t>(kb) << 10; }
+        return kGcBudgetFloor;
+    }();
     want = live_bytes / div;
     if (want < root_scan_bytes) want = root_scan_bytes;
-    if (want < kGcBudgetFloor) want = kGcBudgetFloor;
+    if (want < floor) want = floor;
     if (want > cap) want = cap;
     g_gc_budget = want;
 }
@@ -243,13 +265,32 @@ void* Heap::allocate_pure(size_t size, CellKind kind) {
 }
 
 bool Heap::jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out) {
-    if (pure_cells_off() || size == 0 || kind == CellKind::Environment) return false;
+    if (pure_cells_off() || size == 0) return false;
     const size_t cls = size_class_index(size);
     if (cls == kNumSizeClasses) return false;
     out.active = &active_;
     out.bytes_since_gc = &g_bytes_since_gc;
     out.gc_budget = &g_gc_budget;
     out.bytes_since_major = &bytes_since_major_;
+    out.active_block_offset = offsetof(Heap, active_block_) +
+        (static_cast<size_t>(kind) * kLanes + cls + kNumSizeClasses) * sizeof(HeapBlock*);
+    return true;
+}
+
+void Heap::jit_alloc_base(JitAlloc& out) {
+    out.active = &active_;
+    out.bytes_since_gc = &g_bytes_since_gc;
+    out.gc_budget = &g_gc_budget;
+    out.bytes_since_major = &bytes_since_major_;
+    out.active_block_offset = 0;
+}
+
+bool Heap::jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out, const JitAlloc* base) {
+    if (!base) return jit_pure_alloc(size, kind, out);
+    if (pure_cells_off() || size == 0 || !base->active) return false;
+    const size_t cls = size_class_index(size);
+    if (cls == kNumSizeClasses) return false;
+    out = *base;
     out.active_block_offset = offsetof(Heap, active_block_) +
         (static_cast<size_t>(kind) * kLanes + cls + kNumSizeClasses) * sizeof(HeapBlock*);
     return true;

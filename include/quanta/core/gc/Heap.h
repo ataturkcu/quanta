@@ -66,6 +66,9 @@ public:
         size_t active_block_offset = 0;     // of the lane's active block pointer, in a Heap
     };
     static bool jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out);
+    // The same for code made on another thread than the one it allocates on: `base` holds the allocating thread's words (jit_alloc_base, taken on that thread).
+    static void jit_alloc_base(JitAlloc& out);
+    static bool jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out, const JitAlloc* base);
 
     void* allocate(size_t size, CellKind kind,
                    HeapSegment segment = HeapSegment::Core);
@@ -261,13 +264,9 @@ public:
     // behind. A major is due once the heap has grown by a share of what was
     // live: that is the signal that old-generation garbage is piling up, and
     // it does not depend on how many contexts happened to survive.
-    static size_t bytes_since_major() { return bytes_since_major_; }
+    static size_t bytes_since_major();
     static void note_bytes_since_major(size_t bytes);
-    static void note_major_done(size_t live_bytes) {
-        bytes_since_major_ = 0;
-        live_after_major_ = live_bytes;
-        offheap_since_major_ = 0;
-    }
+    static void note_major_done(size_t live_bytes);
     static size_t live_after_major() { return live_after_major_; }
     // Charges `bytes` toward gc_requested()'s budget for memory the cell heap
     // doesn't see directly (survivor Contexts). An ordinary charge: a minor

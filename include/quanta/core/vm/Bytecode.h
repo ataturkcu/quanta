@@ -522,6 +522,10 @@ enum class Op : uint8_t {
     // element. Operands: start (u16), count (u16).
     CreateArrayConst,
 
+    // JumpIfNotNumber for a switch whose case literals are all int32 values: jumps also for a number that is not an exact int32 (none of the cases can be strictly
+    // equal to it), so what falls through is a whole number the optimizing tier can compare as an integer. Operand: the jump offset (i16).
+    JumpIfNotInt32,
+
     kCount
 };
 
@@ -946,6 +950,22 @@ struct KeyedFeedback {
     uint8_t transition_capacity = 0;
     bool transition_mega = false;
 
+    // GetKeyed-only: for a key read through this site that the entries above cannot answer (an inherited method, `fn[k]` where k is
+    // "call"; a string's own `length`), a GetNamed cache of its own, so get_named learns and answers it as a site with that name would.
+    // A few keys per site: a site that reads more names than that goes on without one.
+    struct NamedRead { std::string key; FeedbackSlot slot; };
+    static constexpr uint8_t kMaxNamedReads = 4;
+    std::vector<std::unique_ptr<NamedRead>> named_reads;
+    bool named_reads_mega = false;
+    FeedbackSlot* named_read_slot(const std::string& key) {
+        for (auto& r : named_reads) if (r->key == key) return &r->slot;
+        if (named_reads_mega) return nullptr;
+        if (named_reads.size() >= kMaxNamedReads) { named_reads_mega = true; return nullptr; }
+        named_reads.push_back(std::make_unique<NamedRead>());
+        named_reads.back()->key = key;
+        return &named_reads.back()->slot;
+    }
+
     // A slot to write the next entry into, or null once the budget is spent.
     Entry* next_entry() {
         if (count == capacity) {
@@ -1208,7 +1228,15 @@ struct BytecodeChunk {
     mutable uint8_t inline_state = 0;
     mutable uint8_t opt_entry = 0;
     mutable bool bl_compiled : 1 = false;
-    bool uses_lookup_cache : 1 = false;
+    // Whether each closure of the chunk keeps its own lookup cache (a name found in an enclosing call's scope is a different binding for each).
+    // Mutable: a chunk that started with one shared cache (shared_lookups) turns to a cache per closure the first time a lookup finds such a binding.
+    mutable bool uses_lookup_cache : 1 = false;
+    // The chunk's lookups were expected to find only what every closure of it finds alike (the global object): its closures share the chunk's own
+    // cache, which only ever holds such entries. A lookup that finds anything else is not cached there, and sets uses_lookup_cache for later closures.
+    bool shared_lookups : 1 = false;
+    // The scopes around the chunk can change while it runs: a direct eval (its own, or an enclosing function's) or a `with`. A name another closure of
+    // the chunk found on the global object may then be bound closer in for this one, so a closure does not take another's entries.
+    bool dynamic_scope : 1 = false;
     mutable const DirectCall* direct = nullptr;
 
     // Baseline JIT (Jit.inc). `jit` is the native translation of `code`, if
@@ -1381,6 +1409,10 @@ struct BytecodeChunk {
     // these three share a single real trigger condition.
     struct EnvBundle {
         std::vector<std::string> env_params;
+        // A function whose other names live in registers keeps its captured parameters in the environment too: the entry bytecode copies each one's argument
+        // in, after the locals (BytecodeCompiler, late_bound_params). Their names and argument indices, so that the seed plan below binds them as well, in the
+        // same place, and the copy finds its entry already there.
+        std::vector<std::pair<std::string, uint16_t>> env_late_params;
         struct EnvLocal { std::string name; bool is_lexical; bool is_const; };
         std::vector<EnvLocal> env_locals;
         // The same names, interned once (Shape::intern). Every call through
@@ -1421,6 +1453,10 @@ struct BytecodeChunk {
         // is sized from it once, so a declared binding gets an index instead
         // of a hash node.
         uint16_t env_slot_total = 0;
+        // The optimizing tier's image of a fresh call environment of this chunk, seeded (Environment::build_image): made once on the thread that runs
+        // the chunk, the first time a unit inlines a call to it, and never changed after; 1 when there is one, 2 when it cannot be made.
+        mutable uint8_t env_image_state = 0;
+        mutable std::vector<uint64_t> env_image;
     };
     std::unique_ptr<EnvBundle> env;
     EnvBundle& ensure_env() { if (!env) env = std::make_unique<EnvBundle>(); return *env; }

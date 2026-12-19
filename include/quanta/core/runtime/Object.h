@@ -118,7 +118,36 @@ public:
 public:
     static uint64_t proto_epoch() { return proto_epoch_; }
 private:
-    static void bump_proto_epoch() { ++proto_epoch_; }
+    static void bump_proto_epoch() { ++proto_epoch_; if (epoch_moved_hook_) epoch_moved_hook_(); }
+public:
+    // Called after either epoch moves, when generated code has checks of them that were compiled away (the optimizing tier's patched epoch sites).
+    static constinit thread_local void (*epoch_moved_hook_)();
+    // The optimizing tier's constant globals: a read of a slot of the global object (const_watch_) that nothing has changed since the watch began
+    // is compiled as the value the slot holds. The watched object carries kUsedAsPrototype, so that every store into one of its slots reaches
+    // note_slot_store (the tiers' own stores test that flag); const_epoch_ moves when a slot such a read was compiled from gets another value.
+    // A property removed or redefined goes through the descriptor epoch, which the same reads check.
+    static uint64_t const_epoch() { return const_epoch_; }
+    static const uint64_t* const_epoch_addr() { return &const_epoch_; }
+    // Whether slot `idx` of `obj` may be compiled as the value it holds now; when it may, the slot is watched from here on.
+    static bool fold_global_slot(Object* obj, uint32_t idx);
+    // The same for a slot of any other object (a constructor's static property), which is then treated as a prototype.
+    static bool fold_slot(Object* obj, uint32_t idx);
+    static void forget_const_watch(const Object* obj);
+    // The slots' states (see Object.cpp), kConstSlots bytes made the first time this is asked: a store the optimizing tier makes inline into a slot of the
+    // watched object goes to the runtime when its byte has kConstSlowStore.
+    static constexpr uint32_t kConstSlots = 1u << 16;
+    static constexpr uint8_t kConstSlowStore = 8;
+    static uint8_t* const_slot_table();
+private:
+    static constinit thread_local uint64_t const_epoch_;
+    static constinit thread_local Object* const_watch_;
+    static constinit thread_local bool const_watch_proto_;      // (the watched object is somebody's prototype as well)
+    static void bump_const_epoch() { ++const_epoch_; if (epoch_moved_hook_) epoch_moved_hook_(); }
+    // What moves proto_epoch_ for a change to an object flagged kUsedAsPrototype: the watched global carries the flag without being a prototype.
+    void note_prototype_changed() const { if (__builtin_expect(this != const_watch_ || const_watch_proto_, 1)) bump_proto_epoch(); }
+    void note_slot_store_slow(const Value* slot, const Value& v) const;
+    void note_proto_slot_store(const Value* slot) const;
+    static void note_const_watch_prototype();
 
     // Same idea as proto_epoch_ for a different question: has ANY object
     // anywhere gained a NEW descriptors_ entry (getter/setter install,
@@ -176,6 +205,9 @@ public:
     // Symbol.hasInstance can be shadowed on any individual function, not just
     // redefined on the one shared prototype.
     static bool has_instance_protector_intact();
+    // Whether any thread has ever had its protector above broken (it never goes back): what the optimizing tier's inline `instanceof` reads, a word that is
+    // the same for every thread where the protector itself is per thread.
+    static const bool* has_instance_broken_anywhere_addr();
     // Every property write asks whether its target is one a protector watches, and
     // answers from a small bit filter of the watched objects' addresses. Rebuilt
     // from the live realms when one is destroyed, so the dead ones' bits do not pile
@@ -201,7 +233,7 @@ public:
     // shape+descriptor sync) must still move this or a cached descriptor-side
     // read (own_desc_value/own_desc_epoch in h_GetNamedRest) can keep
     // answering the pre-write value.
-    static void bump_descriptor_epoch() { if (!descriptor_epoch_holds_) ++descriptor_epoch_; }
+    static void bump_descriptor_epoch() { if (!descriptor_epoch_holds_) { ++descriptor_epoch_; if (epoch_moved_hook_) epoch_moved_hook_(); } }
     // While one of these is alive, defining descriptors does not move the
     // epoch. Only for an object nothing else can have seen yet -- a cache
     // entry can only have gone stale for something it could already reach, and
@@ -431,6 +463,10 @@ public:
     // The cell is a byte copy of one that had an inline butterfly: only the pointer to it is the new cell's own.
     void adopt_copied_inline_butterfly(size_t object_bytes) {
         butterfly_ = reinterpret_cast<Value*>(reinterpret_cast<char*>(this) + object_bytes + sizeof(ButterflyCore));
+    }
+    // The same for a byte copy of an array whose first butterfly was the cell's own (adopt_inline_array_butterfly with `capacity`).
+    void adopt_copied_inline_array_butterfly(size_t object_bytes, uint32_t capacity) {
+        butterfly_ = reinterpret_cast<Value*>(reinterpret_cast<char*>(this) + object_bytes) + capacity + kFullHeaderWidths;
     }
     // The bytes a copy of this object needs to be made from (the object, the core, the slots): 0 when its butterfly is not the cell's own, or is too big for `room` bytes.
     size_t inline_cell_bytes(size_t room) const {
@@ -711,6 +747,9 @@ public:
     bool is_dense_with_trailing_holes() const;
 
     bool proto_chain_has_no_indices() const;
+    // Where this thread keeps proto_chain_has_no_indices()'s one-entry memo (the chain's head, the epoch it was asked at, the answer as a byte), for
+    // generated code that asks the same question without the call: the optimizing tier's inline Array.prototype.push.
+    static void chain_memo_addresses(const void*& head, const void*& epoch, const void*& answer);
 private:
     bool walk_proto_chain_for_indices() const;
 public:
@@ -774,7 +813,10 @@ public:
     // the sweep moves the epoch when one dies, before its address can be handed out again. Moving it here retired every compiled prototype-chain read on
     // the page at each class's first `new`.
     void mark_used_as_prototype() {
-        if (used_as_prototype()) return;
+        if (used_as_prototype()) {
+            if (__builtin_expect(this == const_watch_ && !const_watch_proto_, 0)) { note_const_watch_prototype(); note_became_prototype(); }
+            return;
+        }
         proto_.set_flag(kUsedAsPrototype);
         note_became_prototype();
     }
@@ -886,6 +928,12 @@ public:
     // The shape pointer together with the object-type bits, as stored: one compare of this
     // against a cached word checks shape and type at once (FeedbackBody::Entry).
     uint64_t raw_shape_word() const { return shape_.raw(); }
+    // A store into a slot this object already has, over the value in it. A prototype's method is a constant to the
+    // optimizing tier (held_method), which is guarded by proto_epoch() alone: a different value over a function there moves it.
+    // Every path that writes a known slot past set_property calls this first; anything else is the same as before.
+    [[gnu::always_inline]] void note_slot_store(const Value* slot, const Value& v) const {
+        if (__builtin_expect(proto_.flag(kUsedAsPrototype), 0)) note_slot_store_slow(slot, v);
+    }
     // Whether a for-in reaching this object would report anything of its own.
     // A prototype that would not contributes nothing to the objects below it,
     // and answering that cheaply is what lets an ordinary for-in skip the
@@ -1007,7 +1055,7 @@ public:
         if (new_count > shape_capacity()) return false;
         shape_ = to_shape;
         *shape_slot_ptr(new_count - 1) = value;
-        if (used_as_prototype()) bump_proto_epoch();
+        if (used_as_prototype()) note_prototype_changed();
         return true;
     }
     // A fresh object that takes a literal's final shape before any of its values exist (Op::CreateObjectT).
@@ -1023,7 +1071,7 @@ public:
         if (new_count > shape_capacity()) ensure_shape_capacity(new_count);
         *shape_slot_ptr(new_count - 1) = value;
         // This object may itself be used as another chain's prototype.
-        if (used_as_prototype()) bump_proto_epoch();
+        if (used_as_prototype()) note_prototype_changed();
     }
 
     // Accessor sibling of add_shape_property_cached: `to_shape` must come
@@ -1066,6 +1114,11 @@ public:
     // `at`th is then this object's own to set.
     void copy_fresh_properties(const Object& from);
     void set_fresh_value(size_t at, const Value& value);
+    // The elements of an array that was just made and holds none yet: written straight into its dense store, with one barrier
+    // for the run, instead of a set_element per value (which tests the receiver, probes a descriptor and bumps the length each time).
+    void fill_fresh_elements(const Value* values, uint32_t count);
+    // No descriptor and no named key on record: what a fresh array still is after fill_fresh_elements.
+    bool has_own_descriptors_or_order() const;
 private:
     bool store_in_overflow(const std::string& key, const Value& value);
 
@@ -1991,6 +2044,13 @@ public:
     // construction) and set_name() (a later NamedEvaluation rename). No-op
     // for native functions (native_data()->name is set directly by whichever
     // constructor built it, never shared).
+    // SetFunctionName on a closure the optimizing tier just made (helper_rt_setfnname): set_name's work when the function has no descriptor map, which is
+    // then all of it -- nothing runs and nothing is allocated on the heap. False when it has one (the runtime path rewrites the "name" entry there).
+    bool set_name_plain(const std::string& name) {
+        if (!executable_ || descriptors()) return false;
+        assign_decl_site_name(name);
+        return true;
+    }
     void assign_decl_site_name(const std::string& name) {
         if (!executable_) return;
         // An empty name needs no storage of its own: the bit answers for it,
@@ -2096,6 +2156,10 @@ public:
     // (never class constructors with instance fields).
     void set_construct_slot_hint(uint32_t count) { if (executable_) executable_->construct_slot_hint = count; }
     uint32_t get_construct_slot_hint() const { return executable_ ? executable_->construct_slot_hint : 0; }
+    // The slots a constructed object's cell is given room for, from the hint: rounded to even, with slack for a property or two added after the constructor
+    // (a tree node's links, set by the code that inserts it) when objects this constructor made have had to grow, so that adding them does not move the
+    // slots to a block of their own. An object nothing is added to stays as small as its fields.
+    uint32_t construct_room(uint32_t hint) const;
     const std::string& get_source_text() const {
         if (auto* d = instance_data()) { if (d->overrides && d->overrides->has_source_text) return d->overrides->source_text; }
         static const std::string empty;
@@ -2483,6 +2547,17 @@ namespace ObjectFactory {
     // create_array(0) and the elements get a block of their own.
     constexpr uint32_t kInlineArrayMax = 16;
     std::unique_ptr<Object> create_array_with_room(uint32_t capacity);
+    // An array literal's array of `n` elements (holes until stored), as the interpreter's CreateArray makes it before the realm fixup: for n up to
+    // kInlineArrayMax a byte copy of the first one made, which the optimizing tier copies in place as well (Opt.inc, emit_inline_array). An image is taken
+    // only while one engine runs, and used only while its prototype is still the array prototype; `words` is 0 until it is taken.
+    constexpr size_t kArrayLiteralImageWords = (sizeof(Object) + Object::inline_array_bytes(kInlineArrayMax) + 7) / 8;
+    struct ArrayLiteralImage {
+        uint64_t words = 0;
+        Object* proto = nullptr;
+        alignas(16) uint64_t image[kArrayLiteralImageWords] = {};
+    };
+    extern ArrayLiteralImage g_array_literal_images[kInlineArrayMax + 1];
+    Object* new_array_literal(uint32_t n);
     std::unique_ptr<Object> create_function();
     
     void set_object_prototype(Object* prototype);

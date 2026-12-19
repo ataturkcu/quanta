@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -40,6 +41,13 @@ namespace Quanta {
 // across every object with the same layout, not allocated per-object.
 class alignas(32) Shape {
 public:
+    // Shapes come from a region low in the address space where the platform gives one (x86-64 Linux, MAP_32BIT): a shape word then fits a
+    // sign-extended 32-bit immediate, and generated code compares an object's shape with one instruction instead of loading the word first.
+    // Elsewhere, or once that region is full, from the ordinary heap (the code generator checks each word).
+    static void* operator new(size_t size);
+    static void* operator new(size_t size, std::align_val_t) { return operator new(size); }
+    static void operator delete(void* p) noexcept;
+    static void operator delete(void* p, std::align_val_t) noexcept { operator delete(p); }
     // The empty shape every plain object starts from.
     // Read from a plain thread_local pointer: this is asked for every object that is
     // created, and the function-local static it used to be costs a call and an
@@ -90,6 +98,14 @@ public:
     int32_t find_data_slot(const std::string& key) const { return slots_.find_data(key, slot_count_); }
 
     uint32_t slot_count() const { return slot_count_; }
+    // Whether objects that had this shape went on to need more slot room than they had (a constructor's objects given properties later): a constructor
+    // whose objects end at such a shape makes them with a little room to spare. note_growth() marks the shape an object grew from and the ones above it.
+    bool grew_after() const { return grew_after_; }
+    const Shape* parent_shape() const { return parent_; }
+    void note_growth() const {
+        int n = 0;
+        for (const Shape* s = this; s && !s->grew_after_ && n < 16; s = s->parent_, n++) s->grew_after_ = true;
+    }
 
     // Keys in insertion order (root-to-here), for Object.keys()/for-in over
     // a shape-mode object. O(slot_count) -- an enumeration op, not the
@@ -204,6 +220,8 @@ private:
     // has_descriptor_override's guard), so answering from a bit spares those
     // hits a keyed probe of the slot table.
     bool has_any_accessor_ : 1 = false;
+    // An object of this shape, or of one below it, had to grow its slots to take a property: see grew_after().
+    mutable bool grew_after_ : 1 = false;
 
     // Slot table (key -> flattened slot index), same inline+overflow idiom
     // as HybridDescriptorMap (Object.h). No migration/erase needed --
