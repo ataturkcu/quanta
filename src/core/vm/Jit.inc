@@ -1507,6 +1507,24 @@ bool build_stubs() {
         a.mov_load32(RDI, mem(RDX, offsetof(JitIC, slot)));
         a.cmp32(RDI, RCX);
         a.jcc(CC_AE, miss);
+        // Field types (Shape::nonint): a slot the shape still calls an int32 takes anything else the long way (Object::note_slot_store).
+        {
+            Label int_ok;
+            a.cmp32_imm(RDI, static_cast<int32_t>(Shape::kIntSlots));
+            a.jcc(CC_AE, int_ok);
+            a.mov_load(RCX, mem(RAX, static_cast<int32_t>(JitObjectLayout::shape())));
+            a.and_imm(RCX, static_cast<int32_t>(~static_cast<int64_t>(JitObjectLayout::kShapeTypeMask)));
+            a.movzx16_load(RCX, mem(RCX, static_cast<int32_t>(Shape::nonint_offset())));
+            a.bt(RCX, RDI);
+            a.jcc(CC_B, int_ok);
+            a.movq_to_xmm(XMM0, R13);
+            a.cvttsd2si32(RCX, XMM0);
+            a.cvtsi2sd32(XMM1, RCX);
+            a.movq_from_xmm(RCX, XMM1);
+            a.cmp(RCX, R13);
+            a.jcc(CC_NE, miss);
+            a.bind(int_ok);
+        }
         // The remembered-set barrier the interpreter runs for any stored value
         // that can hold an edge (everything but numbers, booleans, undefined, null).
         a.mov(RCX, R13);
@@ -3144,6 +3162,7 @@ inline uint64_t epoch_now(uint8_t kind) {
 // Whether a site still holds: kind 5 is a shape's facts (the shape in the word, the facts it needs off in its low bits: Shape::facts), the others an epoch's value.
 inline bool epoch_site_holds(uint8_t kind, uint64_t expect) {
     if (kind == 5) return (reinterpret_cast<const Shape*>(expect & ~uint64_t(31))->facts() & (expect & 7)) == 0;
+    if (kind == 6) return (reinterpret_cast<const Shape*>(expect & ~uint64_t(31))->nonint() & (1u << (expect & 15))) == 0;     // (a slot the shape calls an int32: Shape::nonint)
     return epoch_now(kind) == expect;
 }
 inline void fault_sites_forget(void* mem);

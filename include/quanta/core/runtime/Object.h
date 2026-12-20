@@ -958,7 +958,21 @@ public:
     // Every path that writes a known slot past set_property calls this first; anything else is the same as before.
     [[gnu::always_inline]] void note_slot_store(const Value* slot, const Value& v) const {
         if (__builtin_expect(proto_.flag(kUsedAsPrototype), 0)) note_slot_store_slow(slot, v);
+        note_slot_value(static_cast<size_t>(slot - butterfly_), v);
     }
+    // Field types (Shape::nonint): a store of anything but an int32 into slot `idx` turns the slot's bit on in the shape (and below it). Every
+    // write of a slot calls this (or note_slot_store) with the value written, before or after: nothing reads the bit in between.
+    [[gnu::always_inline]] void note_slot_value(size_t idx, const Value& v) const {
+        if (idx >= Shape::kIntSlots) return;
+        const Shape* s = shape_.get();
+        if (s && !(s->nonint() & (1u << idx)) && !Shape::int32_value(std::bit_cast<uint64_t>(v))) note_slot_nonint(static_cast<uint32_t>(idx));
+    }
+    void note_slot_nonint(uint32_t idx) const;
+    // QUANTA_VERIFY_INT_SLOTS=1: each object the collector traces is checked against its shape's int32 slots (Shape::nonint) -- a store that skipped
+    // note_slot_value shows up there, with the object and the slot, and the process stops.
+    static bool verify_int_slots_on() { static const bool on = std::getenv("QUANTA_VERIFY_INT_SLOTS") != nullptr; return on; }
+    void verify_int_slots() const;
+    static void note_shape_nonint(const Shape* s, uint32_t idx);
     // Whether a for-in reaching this object would report anything of its own.
     // A prototype that would not contributes nothing to the objects below it,
     // and answering that cheaply is what lets an ordinary for-in skip the
@@ -1081,6 +1095,7 @@ public:
         shape_ = to_shape;
         *shape_slot_ptr(new_count - 1) = value;
         note_shape_facts();
+        note_slot_value(new_count - 1, value);
         if (used_as_prototype()) note_prototype_changed();
         return true;
     }
@@ -1098,6 +1113,7 @@ public:
         const uint32_t new_count = to_shape->slot_count();
         if (new_count > shape_capacity()) ensure_shape_capacity(new_count);
         *shape_slot_ptr(new_count - 1) = value;
+        note_slot_value(new_count - 1, value);
         // This object may itself be used as another chain's prototype.
         if (used_as_prototype()) note_prototype_changed();
     }

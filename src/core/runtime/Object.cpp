@@ -151,6 +151,26 @@ void Object::note_slot_store_slow(const Value* slot, const Value& v) const {
     note_proto_slot_store(slot);
 }
 
+void Object::verify_int_slots() const {
+    const Shape* s = shape_.get();
+    if (!s) return;
+    const uint32_t n = std::min<uint32_t>(s->slot_count(), Shape::kIntSlots);
+    for (uint32_t i = 0; i < n; i++) {
+        if (!s->slot_int(i)) continue;
+        const Value v = *shape_slot_ptr(i);
+        if (v.is_undefined() || Shape::int32_value(std::bit_cast<uint64_t>(v))) continue;      // (undefined: a fresh object's slot that has no value yet)
+        std::fprintf(stderr, "[int-slots] object %p shape %p slot %u holds %s (bits %016llx) but the shape calls it an int32\n", static_cast<const void*>(this),
+                     static_cast<const void*>(s), i, v.to_string().c_str(), static_cast<unsigned long long>(std::bit_cast<uint64_t>(v)));
+        std::abort();
+    }
+}
+
+void Object::note_slot_nonint(uint32_t idx) const { note_shape_nonint(shape_.get(), idx); }
+
+void Object::note_shape_nonint(const Shape* s, uint32_t idx) {
+    if (s && s->mark_nonint(idx) && epoch_moved_hook_) epoch_moved_hook_();
+}
+
 void Object::note_proto_slot_store(const Value* slot) const {
     if (slot->is_function() && (this != const_watch_ || const_watch_proto_)) bump_proto_epoch();
 }
@@ -534,6 +554,7 @@ bool Object::set_shape_slot(const std::string& key, const Value& value) {
     uint32_t new_count = next->slot_count();
     ensure_shape_capacity(new_count);
     *shape_slot_ptr(new_count - 1) = value;
+    note_slot_value(new_count - 1, value);
     return true;
 }
 
@@ -762,6 +783,7 @@ void Object::bump_array_length(double candidate) {
     if (Value* slot = find_shape_slot("length")) {
         if (candidate > slot->to_number()) {
             Value new_len(candidate);
+            note_slot_store(slot, new_len);
             *slot = new_len;
             if (auto* d = descriptors()) {
                 auto* dit = d->find("length");
@@ -3144,6 +3166,7 @@ bool Object::set_property_descriptor_default(const std::string& key, const Prope
             const uint32_t count = next->slot_count();
             ensure_shape_capacity(count);
             *shape_slot_ptr(count - 1) = desc.get_value();
+            note_slot_value(count - 1, desc.get_value());
             return true;
         }
     }

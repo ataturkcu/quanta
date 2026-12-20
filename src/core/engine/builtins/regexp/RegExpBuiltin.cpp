@@ -232,6 +232,7 @@ static bool regexp_write_last_index(Object* r, double value, bool& ok) {
             d->set_value(Value(value));
         }
     }
+    r->note_slot_store(slot, Value(value));
     *slot = Value(value);
     ok = true;
     return true;

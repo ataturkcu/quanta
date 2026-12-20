@@ -291,6 +291,9 @@ struct Graph {
     // The shapes a guard of this unit relies on the facts of (Shape::facts), by shape: the facts it needs off (as its CheckEpoch kind 5 has them) and the
     // prototype they say every object of the shape has (when kFactMixed is among them). Read on the JS thread when the guard was built.
     std::unordered_map<uint64_t, std::pair<uint8_t, uint64_t>> shape_facts;
+    std::unordered_map<int32_t, uint64_t> store_shape;   // StoreSlot: the shape its object has (when the builder knew it), for its field-type check
+    std::unordered_set<int32_t> int_loads;   // LoadSlot of a slot its shape calls an int32 (Shape::nonint), under a CheckEpoch kind 6
+    std::unordered_map<int32_t, int32_t> int_load_guard;   // that CheckEpoch, by the LoadSlot: dropped where nothing reads the slot as an int32 after all
     // A patched epoch check (kinds 0, 1 and 5) that value numbering found another one dominating with nothing between that can move either: made by that
     // one's site, as more of what it checks (by node: its aux and imm).
     std::unordered_map<int32_t, std::vector<std::pair<uint32_t, uint64_t>>> epoch_extra;
@@ -515,6 +518,8 @@ struct Config {
     bool env_layout = true;           // QUANTA_OPT_ENV_LAYOUT=0: an enclosing scope's entry is tested for its key at every read and write
     bool fn_env_nodes = true;         // QUANTA_OPT_FN_ENV_NODES=0: an inlined callee with no scope of its own finds its function's scope inside each read and write
     bool fresh_literal_barrier = true; // QUANTA_OPT_FRESH_LITERAL_BARRIER=0: the elements written into an array literal the unit just made filter through the barrier
+    bool int_fields = true;           // QUANTA_OPT_INT_FIELDS=0: a slot that has only held int32s (Shape::nonint) is read as a number like any other
+    bool int_compare = true;          // QUANTA_OPT_INT_COMPARE=0: a number masked and compared with a whole constant stays a double
     bool env_fn_known = true;         // QUANTA_OPT_ENV_FN_KNOWN=0: a scope made in place tests its function's code even where a guard has
     bool env_seen = true;             // QUANTA_OPT_ENV_SEEN=0: a scope made in place is not put in the barrier filter's table (the filter finds it unmarked at its first store)
     bool inline_closure = true;       // QUANTA_OPT_INLINE_CLOSURE=0: every closure an inlined callee makes comes from helper_new_closure
@@ -728,6 +733,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_CLOSURE")) c.inline_closure = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_ENV_SEEN")) c.env_seen = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_ENV_FN_KNOWN")) c.env_fn_known = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_INT_COMPARE")) c.int_compare = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_INT_FIELDS")) c.int_fields = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_LITERAL_BARRIER")) c.fresh_literal_barrier = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_NEW_ARRAY_ROOM")) c.new_array_room = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_ENV_CHAINS")) c.env_chains = e[0] != '0';
@@ -987,12 +994,47 @@ private:
     // changed since the unit was built, so the unit is rebuilt (the epoch it checks is read again) instead of the
     // site being given up on.
     // (edge_var -4 instead: a guard of a global read split into guards and a slot read, see LdaLookup -- its failure turns the split off for the unit)
-    void epoch_guard(uint32_t which, uint64_t value, int32_t evar = -2) {
+    int32_t epoch_guard(uint32_t which, uint64_t value, int32_t evar = -2) {
         const int32_t id = emit(K::CheckEpoch, Rep::None, -1, -1, which, value);
         State s = g_.states[snapshot()];
         s.edge_var = evar;
         g_.states.push_back(std::move(s));
         g_.n[id].state = static_cast<int32_t>(g_.states.size() - 1);
+        return id;
+    }
+
+    // A store into slot `slot` of an object of shape `sw` (0: not known here). A slot the shape still calls an int32 (Shape::nonint) is a fact the store's
+    // code keeps (Emitter::emit_field_store_check); the unit does not stand on it (a store after the bit turned finds it on, in its cold path, and goes on).
+    // Whether the code of store `id` may turn a slot's int32 fact on (Emitter::emit_field_store_check): a store of a value not known to be an int32 into a
+    // slot whose bit is off, or of no known shape.
+    bool field_store_may_turn(int32_t id) const {
+#ifdef QUANTA_JIT_ARCH_A64
+        (void)id;
+        return false;
+#else
+        if (!config().int_fields) return false;
+        const Node& nd = g_.n[id];
+        auto clear = [](uint64_t sw, uint32_t slot) { return sw && reinterpret_cast<const Shape*>(sw & ~uint64_t(31))->slot_int(slot); };
+        auto int_val = [&](int32_t x) { return x >= 0 && g_.n[x].op == K::ConstTagged && Shape::int32_value(g_.n[x].imm); };
+        if (nd.op == K::StoreSlot) {
+            if (nd.aux >= Shape::kIntSlots || int_val(nd.b)) return false;
+            auto it = g_.store_shape.find(id);
+            return it == g_.store_shape.end() || clear(it->second, nd.aux);
+        }
+        if (nd.op == K::StoreTrans) return !int_val(nd.b) && clear(nd.imm, nd.aux - 1);
+        if (nd.op == K::StorePoly) {
+            if (int_val(nd.b)) return false;
+            const Graph::StorePolyDesc& sp = g_.store_polys[nd.aux];
+            for (uint8_t k = 0; k < sp.n; k++) if (clear(sp.kind[k] == 0 ? sp.word[k] : sp.to[k], sp.kind[k] == 0 ? sp.slot[k] : sp.slot[k] - 1)) return true;
+        }
+        return false;
+#endif
+    }
+    int32_t store_slot(int32_t obj, int32_t val, uint32_t slot, uint64_t sw) {
+        sw &= ~uint64_t(JitObjectLayout::kShapeTypeMask);
+        const int32_t id = emit(K::StoreSlot, Rep::None, obj, val, slot);
+        if (sw) g_.store_shape[id] = sw;
+        return id;
     }
 
     // ---- typing helpers (builder time) ----
@@ -2442,7 +2484,16 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         } else if (own && (v = const_own(value(rcv), fb.entries[0], F().chunk->names[u16(pc + 2)])) >= 0) {
         } else if (own) {
             guarded(K::CheckShape, Rep::None, obj, -1, 0, fb.entries[0].word);
-            v = emit(K::LoadSlot, Rep::Tagged, obj, -1, fb.entries[0].slot_index);
+            const uint64_t fsw = fb.entries[0].word & ~uint64_t(JitObjectLayout::kShapeTypeMask);
+            const uint32_t fslot = fb.entries[0].slot_index;
+#ifdef QUANTA_JIT_ARCH_A64
+            const bool int_field = false;       // (the stores of the arm64 code keep no field types)
+#else
+            const bool int_field = config().int_fields && fsw && reinterpret_cast<const Shape*>(fsw)->slot_int(fslot);
+#endif
+            const int32_t fg = int_field ? epoch_guard(6, fsw | fslot) : -1;       // (the slot is an int32 for as long as its shape says so: Shape::nonint)
+            v = emit(K::LoadSlot, Rep::Tagged, obj, -1, fslot);
+            if (int_field) { g_.int_loads.insert(v); g_.int_load_guard[v] = fg; }
         } else {
             guarded(K::CheckDense, Rep::None, obj);
             // (An int32: a dense array's elements are all in its storage, which no memory holds 2^31 of. A loop's `i < a.length` then compares integers.)
@@ -2466,7 +2517,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             if (!found || resolve(value(rcv)) != resolve(value(static_cast<uint32_t>(F().this_var)))) return false;
             const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
             const int32_t val = tagged(value(acc()));
-            emit(K::StoreSlot, Rep::None, obj, val, slot);
+            store_slot(obj, val, slot, cp.desc ? reinterpret_cast<uint64_t>(cp.desc->to) : 0);
             return true;
         }
         if (F().gctor && F().this_var >= 0 && F().fnp && resolve(value(rcv)) == resolve(value(static_cast<uint32_t>(F().this_var)))) {
@@ -2532,7 +2583,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)), -1, fnrecv ? 3 : 0);
         guarded(K::CheckShape, Rep::None, obj, -1, 0, fb.entries[0].word);
         const int32_t val = tagged(value(acc()));
-        emit(K::StoreSlot, Rep::None, obj, val, fb.entries[0].slot_index);
+        store_slot(obj, val, fb.entries[0].slot_index, fb.entries[0].word);
         return true;
     }
     case Op::GetKeyed: {
@@ -2775,7 +2826,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         if (!fb || !fb->lit_shape() || !object_value(value(rcv))) return false;
         const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
         guarded(K::CheckShape, Rep::None, obj, -1, 0, reinterpret_cast<uint64_t>(fb->lit_shape()) | JitObjectLayout::kOrdinaryType);
-        emit(K::StoreSlot, Rep::None, obj, tagged(value(acc())), fb->lit_slot());
+        store_slot(obj, tagged(value(acc())), fb->lit_slot(), reinterpret_cast<uint64_t>(fb->lit_shape()));
         return true;
     }
     case Op::JumpIfTrue: case Op::JumpIfFalse: {
@@ -3983,7 +4034,7 @@ inline int32_t Builder::inline_plain_getter(Function* getter, uint64_t receiver_
                 if (make) {
                     const int32_t lo = guarded(K::CheckObj, Rep::Ptr, lits[lit_of_reg[r]].node);
                     guarded(K::CheckShape, Rep::None, lo, -1, 0, reinterpret_cast<uint64_t>(fb->lit_shape()) | JitObjectLayout::kOrdinaryType);
-                    emit(K::StoreSlot, Rep::None, lo, tagged(node_of(acc, acc_lit)), fb->lit_slot());
+                    store_slot(lo, tagged(node_of(acc, acc_lit)), fb->lit_slot(), reinterpret_cast<uint64_t>(fb->lit_shape()));
                 }
                 break;
             }
@@ -5492,6 +5543,8 @@ inline void Builder::narrow_integers() {
             for (int32_t o : {nd.a, nd.b, nd.c}) if (o >= 0) users[resolve(o)].push_back(id);
             if (nd.op == K::Phi) for (int32_t o : nd.ins) if (o >= 0) users[resolve(o)].push_back(id);
         }
+    uint32_t int_compare_hits = 0;
+    std::vector<uint8_t> field_int(nn, 0);      // a CheckNum of an int32 slot's read: a conversion, with nothing to check but a tag
     std::vector<uint32_t> intish_seen(nn, 0u);
     uint32_t intish_mark = 0;
     std::vector<int32_t> intish_stack;
@@ -5508,6 +5561,25 @@ inline void Builder::narrow_integers() {
         if (++intish_mark == 0) { std::fill(intish_seen.begin(), intish_seen.end(), 0u); intish_mark = 1; }
         auto seen_set = [&](int32_t x) { if (intish_seen[x] == intish_mark) return false; intish_seen[x] = intish_mark; return true; };
         seen_set(id);
+        // A number compared with a whole constant and also taken as an int32 (a state word: `(s & HELD) != 0 || s == SUSPENDED`) is read as one: the
+        // comparison is then an integer one, with no constant made a double each time, and the bit operation needs no conversion of its own.
+        if (config().int_compare) {
+            bool cmp_const = false, as_int = false;
+            for (int32_t u : users[id]) {
+                const Node& un = g_.n[u];
+                switch (un.op) {
+                case K::LtF: case K::GtF: case K::LeF: case K::GeF: case K::EqF: case K::NeF: {
+                    const int32_t other = resolve(un.a) == id ? resolve(un.b) : resolve(un.a);
+                    const Node& on = g_.n[other];
+                    if ((on.op == K::I32ToF64 && g_.n[resolve(on.a)].op == K::ConstI32) || (on.op == K::ConstF64 && int_const(on))) cmp_const = true;
+                    break;
+                }
+                case K::ToI32: case K::ToIndex: as_int = true; break;
+                default: break;
+                }
+            }
+            if (cmp_const && as_int) { int_compare_hits++; return true; }
+        }
         for (int32_t u : users[id]) {
             const K k = g_.n[u].op;
             if ((k == K::AddF || k == K::SubF || k == K::MulF || k == K::Phi) && seen_set(u)) stack.push_back(u);
@@ -5524,6 +5596,29 @@ inline void Builder::narrow_integers() {
         }
         return false;
     };
+    // An int32 slot's read is converted where it is wanted as one -- by a bit operation or an index, or through sums on the way to one -- and not where it
+    // is only compared or added as a number: a double's tag check is cheaper than the conversion, and the compare of two doubles as quick as of two integers.
+    auto field_wanted = [&](int32_t id) {
+        for (int32_t u : users[id]) if (g_.n[u].op == K::ToI32 || g_.n[u].op == K::ToIndex) return true;
+        return intish(id);
+    };
+    // The CheckEpoch kind 6 of an int32 slot's read no conversion of it came of: nothing stands on it.
+    auto drop_field_guards = [&]() {
+        if (g_.int_load_guard.empty()) return;
+        std::unordered_set<int32_t> needed;
+        for (int32_t blk : g_.rpo)
+            for (int32_t id : g_.b[blk].nodes) {
+                const Node& nd = g_.n[id];
+                if (nd.dead || nd.op != K::CheckI32 || !(nd.aux & 1u)) continue;
+                auto it = g_.int_load_guard.find(resolve(nd.a));
+                if (it != g_.int_load_guard.end() && it->second >= 0) needed.insert(resolve(it->second));
+            }
+        for (const auto& [ld, gd] : g_.int_load_guard) {
+            if (gd < 0) continue;
+            const int32_t r = resolve(gd);
+            if (!needed.count(r) && g_.n[r].op == K::CheckEpoch && (g_.n[r].aux & 0xF) == 6) g_.n[r].dead = true;
+        }
+    };
     std::vector<int32_t> work;
     for (int32_t blk : g_.rpo)
         for (int32_t id : g_.b[blk].nodes) {
@@ -5532,7 +5627,10 @@ inline void Builder::narrow_integers() {
             switch (nd.op) {
             case K::ConstF64: isint[id] = int_const(nd); break;
             case K::I32ToF64: isint[id] = 1; break;
-            case K::CheckNum: isint[id] = entry_int(nd) || intish(id); break;
+            case K::CheckNum:
+                if (!g_.int_loads.empty() && g_.int_loads.count(resolve(nd.a)) && field_wanted(id)) { isint[id] = 1; int_compare_hits++; field_int[id] = 1; break; }
+                isint[id] = entry_int(nd) || intish(id);
+                break;
             case K::AddF: case K::SubF: case K::MulF: if (nd.state >= 0) { tentative[id] = 1; isint[id] = 1; work.push_back(id); } break;
             case K::Phi: tentative[id] = 1; isint[id] = 1; work.push_back(id); break;
             default: break;
@@ -5555,7 +5653,7 @@ inline void Builder::narrow_integers() {
         }
     }
     // Nothing to gain unless an integer operation or an integer loop variable comes out of it.
-    bool any = false;
+    bool any = int_compare_hits > 0;
     for (int32_t id : work) if (isint[id]) any = true;
     if (!any) {
         for (int32_t id : work) if (g_.n[id].op != K::Phi) g_.n[id].state = -1;
@@ -5595,6 +5693,7 @@ inline void Builder::narrow_integers() {
             }
             if (changed) g_.b[blk].nodes = std::move(out);
         }
+        drop_field_guards();
         return;
     }
     // Rewrite.
@@ -5613,7 +5712,7 @@ inline void Builder::narrow_integers() {
             case K::AddF: nd.op = K::AddI; nd.rep = Rep::I32; break;
             case K::SubF: nd.op = K::SubI; nd.rep = Rep::I32; break;
             case K::MulF: nd.op = K::MulI; nd.rep = Rep::I32; break;
-            case K::CheckNum: nd.op = K::CheckI32; nd.rep = Rep::I32; break;
+            case K::CheckNum: nd.op = K::CheckI32; nd.rep = Rep::I32; if (field_int[id]) nd.aux |= 1u; break;
             case K::Phi: nd.rep = Rep::I32; break;
             default: break;
             }
@@ -5695,6 +5794,7 @@ inline void Builder::narrow_integers() {
             }
         }
     }
+    drop_field_guards();
 }
 
 // What an int32 value can be, as far as the code says: a constant, a mask, a shift, a sum of values that are themselves bounded (a loop counter that starts at
@@ -6356,7 +6456,7 @@ inline void Builder::cse() {
     // The slot reads in the table, by field epoch and index: what a store to that index forgets.
     std::map<std::pair<uint64_t, uint32_t>, std::vector<Key>> slot_reads;
     uint64_t next_epoch = 1;
-    std::vector<uint64_t> end_epoch(nb, 0), end_bepoch(nb, 0), end_gepoch(nb, 0), end_oepoch(nb, 0), end_pepoch(nb, 0), end_fepoch(nb, 0), end_yepoch(nb, 0);
+    std::vector<uint64_t> end_epoch(nb, 0), end_bepoch(nb, 0), end_gepoch(nb, 0), end_oepoch(nb, 0), end_pepoch(nb, 0), end_fepoch(nb, 0), end_yepoch(nb, 0), end_iepoch(nb, 0);
     const bool slot_alias = config().slot_alias;
     auto kind_of = [slot_alias](const Node& nd) {   // 0 not shared, 1 pure, 2 memory-dependent, 3 binding-dependent, 4 guard (shape, density, prototype), 5 global on an object
         const K op = nd.op;
@@ -6370,6 +6470,8 @@ inline void Builder::cse() {
         // element that is there.
         // (The constant epoch moves with a store into a slot of the global object: what can write a global.)
         if (op == K::CheckEpoch && (nd.aux & 0xF) == 4) return 5;
+        // (A slot's int32 fact, kind 6, goes with the prototype epoch and with a store whose code can turn one: an epoch of its own, 9.)
+        if (op == K::CheckEpoch && (nd.aux & 0xF) == 6) return 9;
         if (op == K::CheckEpoch && config().epoch_gvn) return 6;
         // The guard on the global object's shape and the read of its slot a global was split into go with what can write a global, not only with memory.
         if ((op == K::LoadSlot || op == K::CheckShape) && nd.imm2 == 1) return 5;
@@ -6427,14 +6529,15 @@ inline void Builder::cse() {
                op == K::LoadElemPlain;
     };
     auto breaks_bfly = [&](K op) { return breaks_fields(op) || op == K::StoreTrans || op == K::StoreElem || op == K::DefineElem; };
-    // What each block can break (bit 0 memory, 1 bindings, 2 guards, 3 globals, 4 epochs, 5 fields (a slot store included), 6 butterflies): a block where paths meet
+    // What each block can break (bit 0 memory, 1 bindings, 2 guards, 3 globals, 4 epochs, 5 fields (a slot store included), 6 butterflies, 7 int32 slot facts): a block where paths meet
     // again keeps what its dominator knew of every kind that nothing on the way from the dominator breaks.
     std::vector<uint8_t> breaks(nb, 0);
     for (int32_t blk : g_.rpo)
         for (int32_t id : g_.b[blk].nodes) {
             const K op = effect_op(g_.n[id]);
             breaks[blk] |= (breaks_memory(op) ? 1 : 0) | (breaks_bindings(op) ? 2 : 0) | (breaks_guards(op) ? 4 : 0) | (breaks_globals(op) ? 8 : 0) | (breaks_epochs(op) ? 16 : 0) |
-                           (breaks_fields(op) || op == K::StoreSlot || op == K::StoreTrans ? 32 : 0) | (breaks_bfly(op) ? 64 : 0);
+                           (breaks_fields(op) || op == K::StoreSlot || op == K::StoreTrans ? 32 : 0) | (breaks_bfly(op) ? 64 : 0) |
+                           (breaks_epochs(op) || field_store_may_turn(id) ? 128 : 0);
         }
     std::vector<int32_t> seen_mark(nb, -1);
     auto merged_breaks = [&](int32_t blk, int32_t d) -> uint8_t {
@@ -6446,10 +6549,10 @@ inline void Builder::cse() {
             const int32_t x = work.back();
             work.pop_back();
             if (x == d || seen_mark[x] == blk) continue;
-            if (x == blk || g_.b[x].loop_header || g_.b[x].preds.empty() || rpo_num[x] < 0 || rpo_num[x] <= rpo_num[d]) return 0x7F;
+            if (x == blk || g_.b[x].loop_header || g_.b[x].preds.empty() || rpo_num[x] < 0 || rpo_num[x] <= rpo_num[d]) return 0xFF;
             seen_mark[x] = blk;
             acc |= breaks[x];
-            if (acc == 0x7F) return acc;
+            if (acc == 0xFF) return acc;
             for (int32_t p : g_.b[x].preds) work.push_back(p);
         }
         return acc;
@@ -6469,10 +6572,11 @@ inline void Builder::cse() {
         uint64_t pepoch = next_epoch++;
         uint64_t fepoch = next_epoch++;
         uint64_t yepoch = next_epoch++;
+        uint64_t iepoch = next_epoch++;
         const Block& B = g_.b[blk];
         if (B.preds.size() == 1 && idom[blk] == B.preds[0]) {
             epoch = end_epoch[B.preds[0]]; bepoch = end_bepoch[B.preds[0]]; gepoch = end_gepoch[B.preds[0]]; oepoch = end_oepoch[B.preds[0]]; pepoch = end_pepoch[B.preds[0]];
-            fepoch = end_fepoch[B.preds[0]]; yepoch = end_yepoch[B.preds[0]];
+            fepoch = end_fepoch[B.preds[0]]; yepoch = end_yepoch[B.preds[0]]; iepoch = end_iepoch[B.preds[0]];
         }
         else if (B.preds.size() > 1 && !B.loop_header && idom[blk] >= 0 && idom[blk] < kRoot && config().cse_merge) {
             const int32_t d = idom[blk];
@@ -6484,6 +6588,7 @@ inline void Builder::cse() {
             if (!(br & 16)) pepoch = end_pepoch[d];
             if (!(br & 32)) fepoch = end_fepoch[d];
             if (!(br & 64)) yepoch = end_yepoch[d];
+            if (!(br & 128)) iepoch = end_iepoch[d];
         }
         stack.push_back({blk, 0, {}, {}});
         Frame2& fr = stack.back();
@@ -6572,7 +6677,7 @@ inline void Builder::cse() {
             }
             const int kind = kind_of(nd);
             if (kind) {
-                Key k{nd.op, nd.a, nd.b, nd.c, nd.aux, nd.imm, kind == 2 ? epoch : kind == 3 ? bepoch : kind == 4 ? gepoch : kind == 5 ? oepoch : kind == 6 ? pepoch : kind == 7 ? fepoch : kind == 8 ? yepoch : 0};
+                Key k{nd.op, nd.a, nd.b, nd.c, nd.aux, nd.imm, kind == 2 ? epoch : kind == 3 ? bepoch : kind == 4 ? gepoch : kind == 5 ? oepoch : kind == 6 ? pepoch : kind == 7 ? fepoch : kind == 8 ? yepoch : kind == 9 ? iepoch : 0};
                 auto it = table.find(k);
                 // A dense array is also dense enough for a store.
                 if (nd.op == K::CheckDenseSt && it == table.end()) it = table.find(Key{K::CheckDense, nd.a, nd.b, nd.c, nd.aux, nd.imm, gepoch});
@@ -6636,6 +6741,7 @@ inline void Builder::cse() {
             if (breaks_guards(eop)) gepoch = next_epoch++;
             if (breaks_globals(eop)) oepoch = next_epoch++;
             if (breaks_epochs(eop)) pepoch = next_epoch++;
+            if (breaks_epochs(eop) || field_store_may_turn(id)) iepoch = next_epoch++;      // (a store whose code checks a slot's int32 fact can turn it)
         }
         end_epoch[blk] = epoch;
         end_oepoch[blk] = oepoch;
@@ -6644,6 +6750,7 @@ inline void Builder::cse() {
         end_pepoch[blk] = pepoch;
         end_fepoch[blk] = fepoch;
         end_yepoch[blk] = yepoch;
+        end_iepoch[blk] = iepoch;
     };
     for (int32_t e : kids[kRoot]) {
         enter(e);
@@ -8180,6 +8287,14 @@ inline QUANTA_JIT_ABI void helper_proto_slot_store(Object* obj, uint64_t bits, u
     VM::write_barrier_for(obj, v);
 }
 
+// A store the generated code made into a slot its shape still calls an int32 (Shape::nonint), of a value it could not tell is one: the bit turns on (with
+// every shape below) unless the value is an int32, and the code that read the slot as one is sent out (CheckEpoch kind 6). `s` is the shape the slot is
+// of (the one a transition goes to), or null for the object's own.
+inline QUANTA_JIT_ABI void helper_field_store(Object* obj, uint64_t bits, uint64_t slot, const Shape* s) noexcept {
+    if (!s) s = obj->get_shape();
+    if (!Shape::int32_value(bits)) Object::note_shape_nonint(s, static_cast<uint32_t>(slot));
+}
+
 inline QUANTA_JIT_ABI void helper_barrier_value(Object* obj, uint64_t bits) noexcept {
     Value v;
     std::memcpy(&v, &bits, 8);
@@ -8908,6 +9023,72 @@ private:
         return false;
     }
     void emit_barrier_filter(Reg o, Reg v, Label& back);
+    // Field types (Shape::nonint): a store into slot `slot` (of the shape `shape`, or of the object's own when 0) keeps the shape's bit true.
+    bool field_value_int(int32_t x) const {
+        if (x < 0) return false;
+        const Node& nd = g_.n[x];
+        if (nd.op == K::BoxF64) return g_.n[nd.a].op == K::I32ToF64;
+        if (nd.op == K::ConstTagged) return Shape::int32_value(nd.imm);
+        return false;
+    }
+    void emit_field_store_check(Reg o, Reg v, int32_t val_node, uint32_t slot, uint64_t shape) {
+#ifndef QUANTA_JIT_ARCH_A64
+        if (!config().int_fields || slot >= Shape::kIntSlots || field_value_int(val_node)) return;
+        if (shape && (reinterpret_cast<const Shape*>(shape)->nonint() & (1u << slot))) return;      // (a bit only turns on)
+        Label& cold = new_label();
+        Label& back = new_label();
+        Label& check = new_label();
+        auto int_test = [this, v](Label& not_int) {
+            a_.movq_to_xmm(XMM15, v);
+            a_.cvttsd2si32(R11, XMM15);
+            a_.cvtsi2sd32(XMM14, R11);
+            a_.movq_from_xmm(R11, XMM14);
+            a_.cmp(R11, v);
+            a_.jcc(CC_NE, not_int);
+        };
+        if (shape) {
+            // The shape is the one the unit was built on, whose bit was off then (and the unit stands on it: Builder::store_slot): the value has to be an int32.
+            int_test(cold);
+        } else {
+            a_.mov_load(R11, mem(o, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.and_imm(R11, static_cast<int32_t>(~static_cast<int64_t>(JitObjectLayout::kShapeTypeMask)));
+            a_.movzx16_load(R11, mem(R11, static_cast<int32_t>(Shape::nonint_offset())));
+            a_.bt_imm(R11, static_cast<uint8_t>(slot));
+            a_.jcc(CC_AE, check);       // (the bit off: the value has to be an int32)
+        }
+        a_.bind(back);
+        cold_.push_back([this, o, v, slot, shape, &cold, &back, &check, int_test]() {
+            if (!shape) {
+                a_.bind(check);
+                int_test(cold);
+                a_.jmp(back);
+            }
+            a_.bind(cold);
+            if (shape) {
+                // (The bit already on -- another store turned it since the unit was built: nothing to do.)
+                a_.mov_imm64(R11, reinterpret_cast<uint64_t>(reinterpret_cast<const Shape*>(shape)->nonint_addr()));
+                a_.movzx16_load(R11, mem(R11, 0));
+                a_.bt_imm(R11, static_cast<uint8_t>(slot));
+                a_.jcc(CC_B, back);
+            }
+            a_.push(o);
+            a_.push(v);
+            int32_t bytes;
+            save_live(bytes);
+            a_.mov_load(abi::A0, mem(RSP, bytes + kPushBytes));
+            a_.mov_load(abi::A1, mem(RSP, bytes));
+            a_.mov_imm64(abi::A2, slot);
+            a_.mov_imm64(abi::A3, shape);
+            call_c(reinterpret_cast<const void*>(&helper_field_store));
+            restore_live(bytes);
+            a_.pop(v);
+            a_.pop(o);
+            a_.jmp(back);
+        });
+#else
+        (void)o; (void)v; (void)val_node; (void)slot; (void)shape;
+#endif
+    }
     void emit_append_in_place(Reg o, Reg i, Reg v, int32_t val_node, Label& done);
     // The same for a store into the environment whose address is in RAX.
     void emit_env_barrier_check(int32_t val_node, Reg v, bool fresh = false);
@@ -10276,6 +10457,20 @@ inline void Emitter::emit_node(int32_t id) {
     case K::CheckI32: {
         const Reg s = use_g(n.a, RAX);
         const Reg d = def_g(id, RAX);
+#ifndef QUANTA_JIT_ARCH_A64
+        if (n.aux & 1u) {
+            // A slot its shape calls an int32 (Shape::nonint, under its CheckEpoch kind 6): the conversion, and only the leftover of a fresh object's slot that has
+            // no value yet (undefined: a NaN pattern, which converts to INT_MIN) is refused. A real INT_MIN leaves too, and the next build reads it as a number.
+            const Reg t = d == s ? RCX : d;      // (the slot's bits stay where they are while the unit can still leave here)
+            a_.movq_to_xmm(XMM1, s);
+            a_.cvttsd2si32(t, XMM1);
+            a_.cmp32_imm(t, static_cast<int32_t>(0x80000000u));
+            a_.jcc(CC_E, deopt_label(n.state));
+            if (t != d) a_.mov32(d, t);
+            commit_g(id, d);
+            return;
+        }
+#endif
         // An int32 is exactly what comes back with the same bits from an integer. A tag, an infinity and NaN are NaN patterns here and become INT_MIN, a fraction
         // or a number out of range comes back another number, and -0 comes back +0: one compare refuses them all.
         a_.movq_to_xmm(XMM1, s);
@@ -12960,6 +13155,14 @@ inline void Emitter::emit_node(int32_t id) {
             return;
         }
 #endif
+        if (eaux == 6) {
+            // A slot's int32 fact (Shape::nonint): its bit is off still.
+            a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(reinterpret_cast<const Shape*>(n.imm & ~uint64_t(31))->nonint_addr()));
+            a_.movzx16_load(RCX, mem(RCX, 0));
+            a_.bt_imm(RCX, static_cast<uint8_t>(n.imm & 15));
+            a_.jcc(CC_B, dl);
+            return;
+        }
         if (eaux == 5) {
             // A shape's facts (Shape::facts): those this unit needs off are off still.
             a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(reinterpret_cast<const Shape*>(n.imm & ~uint64_t(31))->facts_addr()));
@@ -13132,6 +13335,7 @@ inline void Emitter::emit_node(int32_t id) {
     case K::StoreSlot: {
         const Reg o = use_g(n.a, RAX);
         const Reg v = use_g(n.b, RDX);
+        { auto ss = g_.store_shape.find(id); emit_field_store_check(o, v, n.b, n.aux, ss == g_.store_shape.end() ? 0 : ss->second); }
         if (fresh_store(id)) {
             // An object this unit has just made: nobody inherits from it yet, and the collector has not marked it.
             if (n.c >= 0) {
@@ -13179,6 +13383,7 @@ inline void Emitter::emit_node(int32_t id) {
     case K::StoreTrans: {
         const Reg o = use_g(n.a, RAX);
         const Reg v = use_g(n.b, RDX);
+        emit_field_store_check(o, v, n.b, n.aux - 1, n.imm & ~uint64_t(JitObjectLayout::kShapeTypeMask));
         Label& dl = deopt_label(n.state);
         a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
         a_.mov_load32(R11, mem(RCX, -static_cast<int32_t>(sizeof(Value))));        // the core's capacity word
@@ -13205,6 +13410,8 @@ inline void Emitter::emit_node(int32_t id) {
             Label& miss = new_label();
             cmp_word(RCX, sp.word[k], R11);
             a_.jcc(CC_NE, miss);
+            if (sp.kind[k] == 0) emit_field_store_check(o, v, n.b, sp.slot[k], sp.word[k] & ~uint64_t(JitObjectLayout::kShapeTypeMask));
+            else emit_field_store_check(o, v, n.b, sp.slot[k] - 1, sp.to[k] & ~uint64_t(JitObjectLayout::kShapeTypeMask));
             if (sp.kind[k] == 0) {
                 // An own slot: an object with descriptors of its own, or one somebody inherits from, is the runtime's.
                 a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors | Object::kUsedAsPrototype));

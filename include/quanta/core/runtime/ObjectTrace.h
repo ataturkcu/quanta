@@ -37,6 +37,7 @@ inline void Object::trace_fast(V& v) {
     for (; i < elen; i++) v.edge_value(*element_ptr(i));
     if (shape_) {
         const uint32_t scount = shape_->slot_count();
+        if (__builtin_expect(verify_int_slots_on(), 0)) verify_int_slots();
         for (uint32_t i = 0; i < scount; i++) v.edge_value(*shape_slot_ptr(i));
     }
     if (peek_extras()) trace_extras(v);

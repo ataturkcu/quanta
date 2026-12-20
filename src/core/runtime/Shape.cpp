@@ -112,6 +112,44 @@ Shape::Shape(Shape* parent, const std::string* key, uint32_t slot_index, bool is
       has_any_hidden_(parent && parent->has_any_hidden_) {
     if (parent_) slots_ = parent_->slots_;
     slots_.set(key, slot_index, is_accessor);
+    nonint_ = parent_ ? parent_->nonint_ : 0;
+    if (is_accessor) for (uint32_t i = slot_index; i < slot_index + 2 && i < kIntSlots; i++) nonint_ |= static_cast<uint16_t>(1u << i);
+}
+
+namespace {
+// The children transition_hidden() made, by their parent (few shapes ever take one; shapes live as long as the thread).
+std::unordered_map<const Shape*, std::unordered_map<std::string, Shape*>>& hidden_children() {
+    static thread_local std::unordered_map<const Shape*, std::unordered_map<std::string, Shape*>> children;
+    return children;
+}
+}
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+size_t Shape::nonint_offset() { return offsetof(Shape, nonint_); }
+#pragma GCC diagnostic pop
+
+bool Shape::mark_nonint(uint32_t i) const {
+    if (i >= kIntSlots) return false;
+    const uint16_t bit = static_cast<uint16_t>(1u << i);
+    if (nonint_ & bit) return false;
+    std::vector<const Shape*> work{this};
+    while (!work.empty()) {
+        const Shape* s = work.back();
+        work.pop_back();
+        if (s->nonint_ & bit) continue;       // (set already: so is everything below it)
+        s->nonint_ |= bit;
+        auto push_table = [&](void* table, bool single) {
+            if (!table) return;
+            if (single) { if (auto* st = static_cast<SingleTransition*>(table); st->child) work.push_back(st->child.get()); return; }
+            for (const auto& e : static_cast<TransitionMap*>(table)->entries) if (e.value) work.push_back(e.value.get());
+        };
+        push_table(s->transitions_, s->transitions_is_single_);
+        push_table(s->accessor_transitions_, s->accessor_transitions_is_single_);
+        auto& hidden = hidden_children();
+        if (!hidden.empty()) if (auto it = hidden.find(s); it != hidden.end()) for (const auto& [k, c] : it->second) work.push_back(c);
+    }
+    return true;
 }
 
 constinit thread_local Shape* Shape::root_instance_ = nullptr;
@@ -216,8 +254,7 @@ Shape* Shape::transition_accessor(const std::string& key) {
 
 Shape* Shape::transition_hidden(const std::string& key) {
     // (Few shapes ever take one, so their children are kept here rather than in a table of each shape's own. Shapes live as long as the thread.)
-    static thread_local std::unordered_map<const Shape*, std::unordered_map<std::string, Shape*>> children;
-    auto& of_this = children[this];
+    auto& of_this = hidden_children()[this];
     if (auto it = of_this.find(key); it != of_this.end()) return it->second;
     if (slot_count_ >= kMaxSlots) return nullptr;
     Shape* child = new Shape(this, intern(key), slot_count_);

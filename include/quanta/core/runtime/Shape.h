@@ -76,6 +76,26 @@ public:
     const uint8_t* facts_addr() const { return &facts_; }
     void set_facts(uint8_t f, const void* hint) const { facts_ = f; proto_hint_ = hint; }
 
+    // Field types: which of the first kIntSlots slots some object of this shape, or of a shape above it, has held something other than an int32
+    // (a number whose value is an int32 and not -0). A bit only ever turns on, and turning one on turns it on in every shape below too, so an object
+    // that moves down the tree takes no slot into a shape that says it is an int32 when it is not. Every store into a slot keeps the bit true
+    // (Object::note_slot_value, the generated code's stores); code the optimizing tier compiled on a clear bit reads the slot as an int32, behind a
+    // patched no-op (CheckEpoch kind 6) that the turning on sends out.
+    static constexpr uint32_t kIntSlots = 16;
+    uint16_t nonint() const { return nonint_; }
+    const uint16_t* nonint_addr() const { return &nonint_; }
+    static size_t nonint_offset();        // (where the generated code that knows no particular shape finds it)
+    bool slot_int(uint32_t i) const { return i < kIntSlots && !(nonint_ & (1u << i)); }
+    // Turns bit i on here and below; true when it was off here (the caller moves the epoch).
+    bool mark_nonint(uint32_t i) const;
+    static bool int32_value(uint64_t bits) {
+        double d;
+        __builtin_memcpy(&d, &bits, 8);
+        if (!(d >= -2147483648.0 && d <= 2147483647.0)) return false;      // (NaN, every tag included, fails both)
+        const int32_t i = static_cast<int32_t>(d);
+        return static_cast<double>(i) == d && !(i == 0 && (bits >> 63));
+    }
+
     // Like transition(), but reserves TWO consecutive slots (getter, then
     // setter) for `key` instead of one, and marks the slot accessor-kind --
     // see Object::add_accessor_shape_property_cached. Memoized in a
@@ -234,6 +254,7 @@ private:
     // An object of this shape, or of one below it, had to grow its slots to take a property: see grew_after().
     mutable bool grew_after_ : 1 = false;
     mutable uint8_t facts_ = 0;             // (facts(): in the padding after the bits)
+    mutable uint16_t nonint_ = 0;           // (nonint(): the rest of that padding)
 
     // Slot table (key -> flattened slot index), same inline+overflow idiom
     // as HybridDescriptorMap (Object.h). No migration/erase needed --
