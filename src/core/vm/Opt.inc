@@ -557,6 +557,7 @@ struct Config {
     bool prim_rt = true;
     bool hoist_cond = true;
     bool lazy_mul_zero = true;
+    bool mixed_poly = true;          // a named read of receivers with the property of their own and receivers that inherit it is one read by shape (QUANTA_OPT_MIXED_POLY)
     bool thunk_apply = true;         // a native thunk inlines a callee that passes its arguments on (`f.apply(this, arguments)`) (QUANTA_OPT_THUNK_APPLY)
     bool fuse_concat = true;         // `x + y + z` of primitives joined at once, with no string made for x + y (QUANTA_OPT_FUSE_CONCAT)
     bool inline_typed_length = true; // `ta.length` of a typed array the site has answered for is read inline (QUANTA_OPT_INLINE_TYPED_LENGTH)
@@ -844,6 +845,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPED_LENGTH")) c.inline_typed_length = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_FUSE_CONCAT")) c.fuse_concat = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_APPLY")) c.thunk_apply = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_MIXED_POLY")) c.mixed_poly = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ELEM_NONNEG")) c.elem_nonneg = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TYPED_NONNEG")) c.typed_nonneg = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COALESCE_SLOTS")) c.coalesce_slots = std::atoi(e) != 0;
@@ -2733,6 +2735,53 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             set(acc(), pv);
             if (fused) set(dst, pv);
             return true;
+        }
+        // A site that has met receivers with the property of their own and receivers that find it on their prototype (a default on the prototype that some
+        // objects shadow: RayTrace's `info.isHit`): one read by receiver shape, own slots (kind 4) and prototype cases together.
+        if (config().mixed_poly && own && !fb.proto_mega && fb.proto_count >= 1 && fb.count + fb.proto_count <= 4) {
+            Graph::ProtoPoly mp;
+            bool ok = true;
+            const bool fnrecv0 = (fb.entries[0].word & FeedbackBody::Entry::kTypeBits) == static_cast<uint64_t>(Object::ObjectType::Function);
+            uint8_t k = 0;
+            for (uint8_t i = 0; i < fb.count && ok; i++, k++) {
+                const auto& e = fb.entries[i];
+                if (e.is_accessor || (e.word & FeedbackBody::Entry::kSlow) || ((e.word & FeedbackBody::Entry::kTypeBits) == static_cast<uint64_t>(Object::ObjectType::Function)) != fnrecv0) { ok = false; break; }
+                mp.word[k] = e.word;
+                mp.kind[k] = 4;
+                mp.slot[k] = e.slot_index;
+            }
+            for (uint8_t i = 0; i < fb.proto_count && ok; i++, k++) {
+                const FeedbackBody::ProtoEntry& pe = fb.proto_entries[i];
+                const bool fnk = (pe.receiver_word & FeedbackBody::Entry::kTypeBits) == static_cast<uint64_t>(Object::ObjectType::Function);
+                if (pe.is_getter || pe.is_setter || !pe.receiver_word || !pe.prototype || pe.proto_epoch != Object::proto_epoch() || fnk != fnrecv0) { ok = false; break; }
+                mp.word[k] = pe.receiver_word;
+                mp.proto[k] = reinterpret_cast<uint64_t>(pe.prototype);
+                if (pe.absent) mp.kind[k] = 2;
+                else if (pe.from_descriptor) {
+                    if (pe.desc_epoch != Object::descriptor_epoch()) { ok = false; break; }
+                    mp.kind[k] = 1;
+                    std::memcpy(&mp.value[k], &pe.cached_value, 8);
+                    if (pe.cached_value.is_function()) mp.exe[k] = reinterpret_cast<uint64_t>(pe.cached_value.as_function()->get_executable().get());
+                } else if (pe.holder) { mp.kind[k] = 0; mp.holder[k] = reinterpret_cast<uint64_t>(pe.holder); mp.slot[k] = pe.slot_index; }
+                else { ok = false; break; }
+            }
+            // (no receiver shape twice: an own case and a prototype case of one shape cannot both hold)
+            for (uint8_t a = 0; a < k && ok; a++) for (uint8_t b = a + 1; b < k; b++) if (mp.word[a] == mp.word[b]) ok = false;
+            if (ok) {
+                if (!object_value(value(rcv))) return false;
+                mp.n = k;
+                const int32_t pobj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)), -1, fnrecv0 ? 3 : 0);
+                epoch_guard(0, Object::proto_epoch());
+                bool any_desc = false;
+                for (uint8_t i = 0; i < mp.n; i++) any_desc |= mp.kind[i] == 1;
+                if (any_desc) epoch_guard(1, Object::descriptor_epoch());
+                if (config().shape_facts) for (uint8_t i = 0; i < mp.n; i++) shape_facts_guard(mp.word[i]);
+                g_.proto_polys.push_back(mp);
+                const int32_t pv = guarded(K::LoadProtoPoly, Rep::Tagged, pobj, -1, static_cast<uint32_t>(g_.proto_polys.size() - 1));
+                set(acc(), pv);
+                if (fused) set(dst, pv);
+                return true;
+            }
         }
         if (config().log && !own && !array_len && !inh && fb.count == 0 && fb.proto_count >= 1) {
             const FeedbackBody::ProtoEntry& pe = fb.proto_entries[0];
@@ -14746,7 +14795,7 @@ inline void Emitter::emit_node(int32_t id) {
             cmp_word(RCX, p.word[k], RDX);
             a_.jcc(CC_NE, miss);
             const auto fi = g_.shape_facts.find(p.word[k] & ~uint64_t(31));
-            const bool known_proto = fi != g_.shape_facts.end() && (fi->second.first & Shape::kFactMixed) && fi->second.second == p.proto[k];
+            const bool known_proto = p.kind[k] == 4 || (fi != g_.shape_facts.end() && (fi->second.first & Shape::kFactMixed) && fi->second.second == p.proto[k]);
             if (!known_proto) {
                 a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitObjectLayout::proto())));
                 a_.shr_imm(RDX, 4);
@@ -14758,6 +14807,10 @@ inline void Emitter::emit_node(int32_t id) {
             if (p.kind[k] == 0) {
                 a_.mov_imm64(RDX, p.holder[k]);
                 a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                a_.mov_load(d, mem(RDX, static_cast<int32_t>(p.slot[k] * sizeof(Value))));
+            } else if (p.kind[k] == 4) {
+                // (the receiver's own slot, as LoadPoly reads it)
+                a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
                 a_.mov_load(d, mem(RDX, static_cast<int32_t>(p.slot[k] * sizeof(Value))));
             } else if (p.kind[k] == 1 || p.kind[k] == 3) {
                 a_.mov_imm64(d, p.value[k]);
