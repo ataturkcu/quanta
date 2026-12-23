@@ -458,6 +458,7 @@ inline const KeyIcLayout& keyic_layout() noexcept {
     return l;
 }
 constexpr uint64_t kRtPrimOnly = 0x5052494D;     // (imm2 of a generic binary operation made for primitives only: see Builder::generic_op)
+constexpr uint64_t kRtConcat3 = 0x43415433;      // (imm2 of `x + y + z` made one operation: see Builder::fuse_concats)
 constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8, kRtIterClose = 9, kRtSetKeyed = 10, kRtUnary = 11, kRtDefineOwn = 12, kRtSetFnName = 13, kRtFinComputed = 14, kRtNameComputed = 15, kRtToPropKey = 16;
 constexpr uint64_t kStatusFinished = 0, kStatusRethrow = 1, kStatusResume = 2, kStatusDeopt = 3;
 constexpr uint64_t kStatusThrew = 4;      // (a native unit) it finished with an exception pending in the context
@@ -555,6 +556,7 @@ struct Config {
     bool prim_rt = true;
     bool hoist_cond = true;
     bool lazy_mul_zero = true;
+    bool fuse_concat = true;         // `x + y + z` of primitives joined at once, with no string made for x + y (QUANTA_OPT_FUSE_CONCAT)
     bool inline_typed_length = true; // `ta.length` of a typed array the site has answered for is read inline (QUANTA_OPT_INLINE_TYPED_LENGTH)
     bool elem_nonneg = true;        // the same for an array element read's index (QUANTA_OPT_ELEM_NONNEG)      // an integer product asks its factors' signs (for -0) only when it is zero, on the cold side (QUANTA_OPT_LAZY_MUL_ZERO)
     bool typed_nonneg = true;       // a typed array index read only as one is not sign-checked (the access's own compare does it) (QUANTA_OPT_TYPED_NONNEG)
@@ -838,6 +840,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_COND")) c.hoist_cond = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_LAZY_MUL_ZERO")) c.lazy_mul_zero = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPED_LENGTH")) c.inline_typed_length = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_FUSE_CONCAT")) c.fuse_concat = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ELEM_NONNEG")) c.elem_nonneg = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TYPED_NONNEG")) c.typed_nonneg = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COALESCE_SLOTS")) c.coalesce_slots = std::atoi(e) != 0;
@@ -1332,6 +1335,7 @@ private:
     void narrow_integers();
     void compute_ranges();
     void elide_bounds();
+    void fuse_concats();
     void hoist_invariants();
     void apply_replacements();
     void lower();
@@ -3831,7 +3835,7 @@ inline int native_effect(const Node& nd) {
 // The node's op as the passes that ask what it breaks should see it.
 inline K effect_op(const Node& nd) {
     // (a generic operation made for primitives only checks its operands first: what runs past the check reads and writes nothing of the program's)
-    if (nd.op == K::Rt && nd.aux == kRtBinary && nd.imm2 == kRtPrimOnly && nd.state >= 0) return K::ConstI32;
+    if (nd.op == K::Rt && nd.aux == kRtBinary && (nd.imm2 == kRtPrimOnly || nd.imm2 == kRtConcat3) && nd.state >= 0) return K::ConstI32;
     if (nd.op != K::CallNative) return nd.op;
     const int e = native_effect(nd);
     return e == 0 ? K::ConstI32 : e == 1 ? K::StoreElem : K::CallNative;
@@ -5475,6 +5479,7 @@ inline void Builder::finalize() {
     hoist_invariants();
     compute_ranges();
     eliminate_dead();
+    if (config().fuse_concat && config().prim_rt) fuse_concats();
     if (config().elide_bounds) elide_bounds();
     if (config().thread_same_cond) thread_same_conds();
     if (config().thread_bools) thread_bool_phis();
@@ -6557,6 +6562,75 @@ inline void Builder::elide_bounds() {
             }
         if (config().log && dropped) std::fprintf(stderr, "[opt] %u typed indices need no sign check\n", dropped);
     }
+}
+
+// `x + y + z` (a template literal's pieces, `'key ' + k + ' in node'`): two generic additions made for primitives only, the first one's result read by the second
+// alone and nothing between them in the block that does anything, are made one operation of three operands. While all three are primitives it joins them at
+// once (no string is made for x + y, which would die at once and leave holes between the ones that live); otherwise it leaves at the first addition's state,
+// before either has run (nothing between them is run twice), and the interpreter does both.
+inline void Builder::fuse_concats() {
+    using BO = BinaryExpression::Operator;
+    auto is_add = [&](const Node& nd) {
+        return !nd.dead && nd.op == K::Rt && nd.aux == kRtBinary && nd.imm2 == kRtPrimOnly && nd.state >= 0 && nd.a >= 0 && nd.b >= 0 &&
+               static_cast<BO>(nd.imm & 0xFF) == BO::ADD;
+    };
+    auto quiet = [&](const Node& nd) {
+        switch (nd.op) {
+        case K::ConstTagged: case K::ConstF64: case K::ConstBool: case K::ConstI32: case K::LoadReg: case K::LoadAcc: case K::I32ToF64: case K::BoxF64: case K::BoxBool:
+            return true;
+        default: return false;
+        }
+    };
+    std::vector<uint32_t> uses(g_.n.size(), 0);
+    std::vector<uint32_t> state_users(g_.states.size(), 0);
+    auto note = [&](int32_t u) { if (u >= 0) uses[resolve(u)]++; };
+    for (int32_t B : g_.rpo) {
+        for (int32_t id : g_.b[B].nodes) {
+            const Node& nd = g_.n[id];
+            if (nd.dead) continue;
+            note(nd.a); note(nd.b); note(nd.c);
+            for (int32_t o : nd.ins) note(o);
+            if (nd.state >= 0 && static_cast<size_t>(nd.state) < state_users.size()) state_users[nd.state]++;
+        }
+        note(g_.b[B].term.cond);
+    }
+    // (a state's values count as uses, but the second addition's own state is given up with it: its use of the first is not counted when nothing else has that state)
+    std::vector<std::vector<int32_t>> state_vals(g_.states.size());
+    for (size_t si = 0; si < g_.states.size(); si++) for (const auto& vd : g_.states[si].defs) { note(vd.second); state_vals[si].push_back(vd.second); }
+    uint32_t fused = 0;
+    for (int32_t B : g_.rpo) {
+        const auto& nodes = g_.b[B].nodes;
+        for (size_t xi = 0; xi < nodes.size(); xi++) {
+            Node& x = g_.n[nodes[xi]];
+            if (!is_add(x)) continue;
+            const int32_t yid = resolve(x.a);
+            Node& y = g_.n[yid];
+            if (!is_add(y) || y.blk != x.blk || y.state == x.state) continue;
+            uint32_t own = 1;     // (x reads it)
+            if (resolve(x.b) == yid) continue;
+            if (state_users[x.state] == 1) for (int32_t v : state_vals[x.state]) if (v >= 0 && resolve(v) == yid) own++;
+            if (uses[yid] != own) continue;
+            // y comes before x in the block, with only quiet nodes between (none that does anything a second run would show, none that can leave)
+            size_t yi = xi;
+            bool ok = false;
+            for (size_t k = xi; k-- > 0;) {
+                if (nodes[k] == yid) { yi = k; ok = true; break; }
+                const Node& m = g_.n[nodes[k]];
+                if (!m.dead && !quiet(m)) break;
+            }
+            if (!ok || yi >= xi) continue;
+            x.c = x.b;
+            x.a = y.a;
+            x.b = y.b;
+            x.state = y.state;
+            x.ofn = y.ofn;
+            x.opc = y.opc;
+            x.imm2 = kRtConcat3;
+            y.dead = true;
+            fused++;
+        }
+    }
+    if (config().log && fused) std::fprintf(stderr, "[opt] %u additions of three operands made one\n", fused);
 }
 
 inline void Builder::compute_ranges() {
@@ -8549,6 +8623,34 @@ inline QUANTA_JIT_ABI uint64_t helper_str_concat(uint64_t l, uint64_t r) noexcep
     String* b = std::bit_cast<Value>(r).as_string();
     if (a->byte_size() + b->byte_size() > String::kMaxBytes) return 0;
     return std::bit_cast<uint64_t>(Value(String::make_concat(a, b)));
+}
+// x + y + z of three primitives (Builder::fuse_concats): as the two additions would answer, or kTdzBits to leave (a string too long, a boolean added to a number:
+// the interpreter does them). (No sum is that value: it is not a number's bits, and +0 is 0.)
+inline uint64_t concat3_add(Value x, Value y, bool& fail) noexcept {
+    if (x.is_string() || y.is_string()) {
+        String* xs = x.is_string() ? x.as_string() : nullptr;
+        String* ys = y.is_string() ? y.as_string() : nullptr;
+        if (!xs) { if (x.is_bigint() || x.is_symbol()) { fail = true; return 0; } xs = Value(x.to_string()).as_string(); }
+        if (!ys) { if (y.is_bigint() || y.is_symbol()) { fail = true; return 0; } ys = Value(y.to_string()).as_string(); }
+        if (xs->byte_size() + ys->byte_size() > String::kMaxBytes) { fail = true; return 0; }
+        return std::bit_cast<uint64_t>(Value(String::make_concat(xs, ys)));
+    }
+    if (x.is_number() && y.is_number()) return std::bit_cast<uint64_t>(Value(x.as_number() + y.as_number()));
+    fail = true;
+    return 0;
+}
+inline QUANTA_JIT_ABI uint64_t helper_str_concat3(uint64_t a, uint64_t b, uint64_t c) noexcept {
+    const Value va = std::bit_cast<Value>(a), vb = std::bit_cast<Value>(b), vc = std::bit_cast<Value>(c);
+    if (va.is_string() && vb.is_string() && vc.is_string()) {
+        String* x = va.as_string(); String* y = vb.as_string(); String* z = vc.as_string();
+        if (x->byte_size() + y->byte_size() + z->byte_size() > String::kMaxBytes) return kTdzBits;
+        return std::bit_cast<uint64_t>(Value(String::make_concat3(x, y, z)));
+    }
+    bool fail = false;
+    const uint64_t ab = concat3_add(va, vb, fail);
+    if (fail) return kTdzBits;
+    const uint64_t r = concat3_add(std::bit_cast<Value>(ab), vc, fail);
+    return fail ? kTdzBits : r;
 }
 // The unary operators the unit has no numbers for (kRtUnary; imm is the root pc above the kind): -x, +x, the numeric conversion, a template literal's piece.
 // As the interpreter's handlers do them.
@@ -13098,6 +13200,42 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::Rt: {
         const int32_t area = native_args_ * 8;
+        if (n.aux == kRtBinary && n.imm2 == kRtConcat3) {
+            // x + y + z (Builder::fuse_concats): any operand an object, a function, a symbol or a BigInt, or the helper's 0, leaves at the first addition's state.
+            Label& dl = deopt_label(n.state);
+            for (int32_t o : {n.a, n.b, n.c}) {
+                if (g_.n[o].op == K::ConstTagged) {
+                    const uint32_t t = static_cast<uint32_t>(g_.n[o].imm >> 48);
+                    if (t == 0x7FF5 || t == 0x7FF6 || t == 0x7FF7 || t == 0x7FF9) { a_.jmp(dl); }
+                    continue;
+                }
+                const Reg r = use_g(o, RAX);
+                a_.mov(RCX, r);
+                a_.shr_imm(RCX, 48);
+                a_.sub32_imm(RCX, 0x7FF5);
+                a_.cmp32_imm(RCX, 2);
+                a_.jcc(CC_BE, dl);
+                a_.cmp32_imm(RCX, 4);
+                a_.jcc(CC_E, dl);
+            }
+            { const Reg r = use_g(n.a, RAX); a_.mov_store(mem(RSP, area), r); }
+            { const Reg r = use_g(n.b, RAX); a_.mov_store(mem(RSP, area + 8), r); }
+            { const Reg r = use_g(n.c, RAX); a_.mov_store(mem(RSP, area + 16), r); }
+            int32_t bytes;
+            save_live(bytes, &cur_ls_);
+            a_.mov_load(abi::A0, mem(RSP, bytes + area));
+            a_.mov_load(abi::A1, mem(RSP, bytes + area + 8));
+            a_.mov_load(abi::A2, mem(RSP, bytes + area + 16));
+            call_c(reinterpret_cast<const void*>(&helper_str_concat3));
+            restore_live(bytes, &cur_ls_);
+            a_.mov_imm64(R11, kTdzBits);
+            a_.cmp(RAX, R11);
+            a_.jcc(CC_E, dl);
+            const Reg d = def_g(id, RAX);
+            if (d != RAX) a_.mov(d, RAX);
+            commit_g(id, d);
+            return;
+        }
         if (n.aux == kRtBinary && n.imm2 == kRtPrimOnly && n.state >= 0) {
             // Neither operand an object, a function, a symbol or a BigInt (tags 0x7FF5, 0x7FF6, 0x7FF7, 0x7FF9): leave before anything runs.
             Label& dl = deopt_label(n.state);
