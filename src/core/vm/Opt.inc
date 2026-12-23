@@ -413,6 +413,7 @@ struct Avoid {
     std::set<std::pair<const BytecodeChunk*, uint32_t>> loose_failed;   // `==` sites (chunk, pc) whose speculation on objects and nullish values failed: the generic operation
     std::set<uint32_t> nohoist;                                      // pcs of loop headers whose hoisted checks failed before entering the loop: nothing is hoisted out of those
     std::set<uint32_t> typed_failed;                                 // pcs of element accesses whose typed-array speculation failed (see translate_fast's typed_site)
+    std::set<std::pair<const BytecodeChunk*, uint32_t>> prim_failed;  // generic operations (chunk, pc) that met an object or a symbol: made so they may run script
     bool fallback_all = false;                                       // one did: every inlined call of this chunk's units is built that way (the profile was too short for this chunk's callees)
     uint32_t epoch_rebuilds = 0;                        // builds made again for a moved epoch
     // Polymorphic loads (chunk, pc) that met a receiver shape their unit did not know: the interpreter has added it to the site's feedback, so the next build
@@ -454,6 +455,7 @@ inline const KeyIcLayout& keyic_layout() noexcept {
     }();
     return l;
 }
+constexpr uint64_t kRtPrimOnly = 0x5052494D;     // (imm2 of a generic binary operation made for primitives only: see Builder::generic_op)
 constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8, kRtIterClose = 9, kRtSetKeyed = 10, kRtUnary = 11, kRtDefineOwn = 12, kRtSetFnName = 13, kRtFinComputed = 14, kRtNameComputed = 15, kRtToPropKey = 16;
 constexpr uint64_t kStatusFinished = 0, kStatusRethrow = 1, kStatusResume = 2, kStatusDeopt = 3;
 constexpr uint64_t kStatusThrew = 4;      // (a native unit) it finished with an exception pending in the context
@@ -545,7 +547,10 @@ struct Config {
     bool desc_known_own = true;
     bool coalesce_add = true;
     bool coalesce_bits = true;
-    bool share_phi_slots = true;     // a spilled value and a phi it feeds share a stack slot where their lives do not meet (QUANTA_OPT_SHARE_PHI_SLOTS)       // the same for and, or, xor, the shifts and not (QUANTA_OPT_COALESCE_BITS)        // an integer add or subtract takes its first operand's register where that operand's life ends (QUANTA_OPT_COALESCE_ADD)      // a constant receiver with descriptors, none for the name: its own slot read under the descriptor epoch      // a runtime read of an object with descriptors, none for the name, answered from the site's entries          // QUANTA_OPT_PARSEINT_NUM=0: parseInt(x) of a number is the native's call, not computed in the unit
+    bool share_phi_slots = true;
+    bool spill_cache_fallthrough = true;
+    bool hoist_env_by_name = true;
+    bool prim_rt = true;            // a generic binary operation that met only primitives checks its operands and runs no script (QUANTA_OPT_PRIM_RT)  // a loop's environment read of a name none of its stores writes leaves the loop (QUANTA_OPT_HOIST_ENV_NAME)   // a value just stored to its slot is taken from its register across a block start only the fall-through reaches (QUANTA_OPT_SPILL_FALL)     // a spilled value and a phi it feeds share a stack slot where their lives do not meet (QUANTA_OPT_SHARE_PHI_SLOTS)       // the same for and, or, xor, the shifts and not (QUANTA_OPT_COALESCE_BITS)        // an integer add or subtract takes its first operand's register where that operand's life ends (QUANTA_OPT_COALESCE_ADD)      // a constant receiver with descriptors, none for the name: its own slot read under the descriptor epoch      // a runtime read of an object with descriptors, none for the name, answered from the site's entries          // QUANTA_OPT_PARSEINT_NUM=0: parseInt(x) of a number is the native's call, not computed in the unit
     bool soft_keyed_seen = true;       // QUANTA_OPT_SOFT_KEYED_SEEN=0: a cautious unit reads every element through the generic keyed read, even where the site has only read dense arrays
     bool keyed_own_desc = true;        // QUANTA_OPT_KEYED_OWN_DESC=0: F[k] of an own property in F's descriptor map stays the generic keyed read
     bool wrap_add = true;              // QUANTA_OPT_WRAP_ADD=0: ToInt32 of a sum of two int32 values stays a double sum and a conversion
@@ -815,6 +820,9 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_COALESCE_ADD")) c.coalesce_add = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COALESCE_BITS")) c.coalesce_bits = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_SHARE_PHI_SLOTS")) c.share_phi_slots = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_SPILL_FALL")) c.spill_cache_fallthrough = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_HOIST_ENV_NAME")) c.hoist_env_by_name = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_PRIM_RT")) c.prim_rt = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_LOOSE_BOOL_EQ")) c.loose_bool_eq = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_GLOBAL_STORE")) c.proto_global_store = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_SETTER")) c.proto_setter_call = std::atoi(e) != 0;
@@ -3783,6 +3791,8 @@ inline int native_effect(const Node& nd) {
 }
 // The node's op as the passes that ask what it breaks should see it.
 inline K effect_op(const Node& nd) {
+    // (a generic operation made for primitives only checks its operands first: what runs past the check reads and writes nothing of the program's)
+    if (nd.op == K::Rt && nd.aux == kRtBinary && nd.imm2 == kRtPrimOnly && nd.state >= 0) return K::ConstI32;
     if (nd.op != K::CallNative) return nd.op;
     const int e = native_effect(nd);
     return e == 0 ? K::ConstI32 : e == 1 ? K::StoreElem : K::CallNative;
@@ -3831,7 +3841,13 @@ inline bool Builder::generic_op(const Insn& in) {
         const uint32_t r = reg(pc + 1);
         if (!ok_reg(r)) return false;
         const int32_t l = tagged(value(r)), rr = tagged(value(acc()));
-        const int32_t v = runtime(l, rr, kRtBinary, (static_cast<uint64_t>(root_pc) << 8) | static_cast<uint64_t>(bop));
+        // An operation that met only primitives here (numbers, strings, booleans, null, undefined) runs no script while it meets only those: made so, with
+        // the operands' tags checked first, it lets a loop keep what it reads out of it. Not for `instanceof` and `in`, which look into objects.
+        const bool prim = config().prim_rt && op != Op::TestInstanceOf && op != Op::TestIn &&
+                          !(avoid_ && avoid_->prim_failed.count({F().chunk, pc}));
+        const int32_t v = prim ? guarded(K::Rt, Rep::Tagged, l, rr, kRtBinary, (static_cast<uint64_t>(root_pc) << 8) | static_cast<uint64_t>(bop))
+                               : runtime(l, rr, kRtBinary, (static_cast<uint64_t>(root_pc) << 8) | static_cast<uint64_t>(bop));
+        if (prim) g_.n[v].imm2 = kRtPrimOnly;
         // `instanceof` answers a boolean whatever its operands: the unit takes it as one, so a branch on it (`if (x instanceof C)`, `!(x instanceof C)`)
         // tests the bit instead of asking a tagged value whether it is truthy.
         if (op == Op::TestInstanceOf && config().inline_instanceof && config().instanceof_bool) g_.n[v].rep = Rep::Bool;
@@ -5813,6 +5829,10 @@ inline void Builder::hoist_invariants() {
         if (avoid_ && avoid_->nohoist.count(g_.b[H].start_pc)) continue;
         // Nothing may run script, and nothing may store a variable, in the loop.
         bool opaque = false, stepping = false, env_store = false, reg_store = false, slot_store = false, elem_store = false;
+        // The names the loop's environment stores write (a store by slot writes the binding of its name and no other), and whether anything else changes a
+        // scope (a new block scope, a store by a name resolved at run time): without that, a read of a name no store in the loop writes is the same every turn.
+        std::vector<uint64_t> env_store_names;
+        bool env_store_other = false;
         // For a named slot's read (and its butterfly): what moves a butterfly or changes a shape (bfly_move), what writes a property other than through a slot of a
         // shape the unit checked (other_named), and the slot stores, by index.
         bool bfly_move = false, other_named = false;
@@ -5838,11 +5858,12 @@ inline void Builder::hoist_invariants() {
                 switch (effect_op(nd)) {
                 case K::Step: case K::StepExit: case K::FrameOp: opaque = stepping = true; break;
                 case K::CallNative: case K::CallFn: case K::Rt: case K::LoadElemPlain: case K::StoreElemPlain: case K::NewLiteral: case K::NewObject: case K::NewArray: case K::NewArrayConst: opaque = true; break;
-                case K::StoreEnv: case K::NewBlockEnv: case K::AdvanceEnv: env_store = true; break;      // (a new block environment answers the next read with other bindings)
-                case K::StoreLookup: env_store = true; slot_store = true; if ((nd.aux & 3) != 0) other_named = true; if (nd.imm2) lookup_names.push_back(nd.imm2); else named_store = true; break;
+                case K::StoreEnv: env_store = true; env_store_names.push_back(nd.imm); break;
+                case K::NewBlockEnv: case K::AdvanceEnv: env_store = true; env_store_other = true; break;      // (a new block environment answers the next read with other bindings)
+                case K::StoreLookup: env_store = true; env_store_other = true; slot_store = true; if ((nd.aux & 3) != 0) other_named = true; if (nd.imm2) lookup_names.push_back(nd.imm2); else named_store = true; break;
                 case K::StoreSlot: case K::StoreTrans: slot_store = true; named_store = true; field_stores.push_back(id); if (nd.op == K::StoreTrans) bfly_move = true; break;
                 case K::StorePoly: slot_store = true; named_store = true; opaque = true; break;      // (it can change the shape of an object the loop checks)
-                case K::StoreEnvName: case K::InitEnvName: env_store = true; named_store = true; other_named = true; break;
+                case K::StoreEnvName: case K::InitEnvName: env_store = true; env_store_other = true; named_store = true; other_named = true; break;
                 case K::LoadEnvName: case K::IterElem: case K::Trap: named_store = true; break;
                 case K::StoreElem: case K::StoreTyped: case K::DefineElem: elem_store = true; if (nd.op != K::StoreTyped) bfly_move = true; break;
                 case K::StoreReg: case K::StoreAcc: reg_store = true; break;
@@ -6020,7 +6041,8 @@ inline void Builder::hoist_invariants() {
                         }
                     break;
                 case K::LoadEnv:
-                    movable = !env_store;
+                    movable = !env_store || (config().hoist_env_by_name && !env_store_other &&
+                                             std::find(env_store_names.begin(), env_store_names.end(), nd.imm) == env_store_names.end());
                     // A load through a function's own scope chain: only with the checks that the value is that function leaving the loop with it.
                     if (nd.a >= 0)
                         for (int32_t b2 : L.body)
@@ -12793,6 +12815,28 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::Rt: {
         const int32_t area = native_args_ * 8;
+        if (n.aux == kRtBinary && n.imm2 == kRtPrimOnly && n.state >= 0) {
+            // Neither operand an object, a function, a symbol or a BigInt (tags 0x7FF5, 0x7FF6, 0x7FF7, 0x7FF9): leave before anything runs.
+            Label& dl = deopt_label(n.state);
+            for (int32_t o : {n.a, n.b}) {
+                if (o < 0) continue;
+                if (g_.n[o].op == K::ConstTagged) {
+                    const uint32_t t = static_cast<uint32_t>(g_.n[o].imm >> 48);
+                    if (t == 0x7FF5 || t == 0x7FF6 || t == 0x7FF7 || t == 0x7FF9) { a_.jmp(dl); }
+                    continue;
+                }
+                Label& fine = new_label();
+                const Reg r = use_g(o, RAX);
+                a_.mov(RCX, r);
+                a_.shr_imm(RCX, 48);
+                a_.sub32_imm(RCX, 0x7FF5);
+                a_.cmp32_imm(RCX, 2);
+                a_.jcc(CC_BE, dl);
+                a_.cmp32_imm(RCX, 4);
+                a_.jcc(CC_E, dl);
+                a_.bind(fine);
+            }
+        }
         // `obj instanceof F` of a constructor the unit knows (a global the unit was compiled as, see Object::fold_slot) with a body: F's `prototype` looked for
         // up the chain of an object here, with no call and nothing saved; anything else (not an object, Symbol.hasInstance defined anywhere, no prototype
         // made yet, a proxy on the chain) goes the generic way below.
@@ -16153,7 +16197,12 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
     for (size_t i = 0; i < order_.size() && !why_; i++) {
         const int32_t blk = order_[i];
         cur_blk_ = blk;
+        // A block whose one way in is the fall-through from the block just emitted, where nothing has been emitted since a value was stored to its slot, still has
+        // that value in its register: the label bound here takes no other path in.
+        const bool keep_spill = config().spill_cache_fallthrough && i > 0 && spill_cache_pos_ == a_.size() && spill_cache_binds_ == a_.binds &&
+                                g_.b[blk].preds.size() == 1 && g_.b[blk].preds[0] == order_[i - 1] && !g_.b[blk].synthetic;
         a_.bind(*blk_label_[blk]);
+        if (keep_spill) spill_cache_binds_ = a_.binds;
         if (g_.b[blk].synthetic && g_.b[blk].osr_pc >= 0)
             entries.push_back({static_cast<uint32_t>(g_.b[blk].osr_pc), static_cast<uint32_t>(a_.size())});
         if (!config().bin_dir.empty()) code_fmap_.push_back({static_cast<uint32_t>(a_.size()), g_.b[blk].func});
