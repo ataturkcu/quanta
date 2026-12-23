@@ -554,6 +554,7 @@ struct Config {
     bool hoist_env_by_name = true;
     bool prim_rt = true;
     bool hoist_cond = true;
+    bool coalesce_slots = true;     // a phi and its input on the stack share a slot where their real lives do not meet (QUANTA_OPT_COALESCE_SLOTS)
     bool bool_bits = true;          // a bit operation on booleans is an integer operation (QUANTA_OPT_BOOL_BITS)
     bool inline_proto_read = true;  // `F.prototype` of a function with its prototype field set is read inline (QUANTA_OPT_INLINE_PROTO)
     bool forwarder_memo = true;     // `new` of a Class.create forwarder remembers the method it found (QUANTA_OPT_FWD_MEMO)
@@ -831,6 +832,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_ENV_NAME")) c.hoist_env_by_name = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PRIM_RT")) c.prim_rt = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_COND")) c.hoist_cond = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_COALESCE_SLOTS")) c.coalesce_slots = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_BOOL_BITS")) c.bool_bits = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_PROTO")) c.inline_proto_read = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_FWD_MEMO")) c.forwarder_memo = std::atoi(e) != 0;
@@ -10781,6 +10783,79 @@ inline bool Emitter::allocate() {
         loc_ = std::move(locA); nslots_ = slotsA; used_gpr_ = ugA; used_xmm_ = uxA;
         ivl_start_ = start;
         ivl_end_ = end;
+    }
+    // A phi on the stack and an input of it in another slot cost a copy from slot to slot on that edge. Their intervals (with no holes) can meet where the values
+    // never are live together: a dispatch loop whose other edges hand the phi back unchanged keeps it to the loop's end, past where the input is made. On the real
+    // liveness, two values interfere only when one is live where the other is made; where neither is, and nothing else in the slot is either, the input moves
+    // into the phi's slot (or the phi into the input's), and the copy goes.
+    if (config().coalesce_slots) {
+        std::vector<int32_t> pos_in_blk(nn, -1);
+        for (int32_t blk : order_) { int32_t k = 0; for (int32_t id : g_.b[blk].nodes) pos_in_blk[id] = k++; }
+        // The last use of each value on the stack in each block it is used in (one walk of every use), for the question below.
+        // (Only the values the question can be asked of: those in a slot of a phi or of an input of it, where the two are in different slots; and only the blocks
+        // they are made in, where it is asked.)
+        std::vector<uint8_t> on_stack(nn, 0), cand_slot(static_cast<size_t>(std::max(nslots_, 0)), 0), cand_blk(g_.b.size(), 0);
+        for (int32_t blk : order_)
+            for (int32_t ph : g_.b[blk].nodes) {
+                if (g_.n[ph].op != K::Phi) break;
+                if (g_.n[ph].dead || !needs_loc(ph) || loc_[ph].kind != kStack) continue;
+                for (int32_t in : g_.n[ph].ins)
+                    if (in >= 0 && in != ph && needs_loc(in) && loc_[in].kind == kStack && loc_[in].slot != loc_[ph].slot) {
+                        if (loc_[ph].slot < nslots_) cand_slot[loc_[ph].slot] = 1;
+                        if (loc_[in].slot < nslots_) cand_slot[loc_[in].slot] = 1;
+                    }
+            }
+        for (int32_t id : ids)
+            if (loc_[id].kind == kStack && loc_[id].slot >= 0 && loc_[id].slot < nslots_ && cand_slot[loc_[id].slot]) {
+                on_stack[id] = 1;
+                if (g_.n[id].blk >= 0) cand_blk[g_.n[id].blk] = 1;
+            }
+        std::unordered_map<uint64_t, int32_t> last_use;
+        for (int32_t blk : order_) {
+            if (!cand_blk[blk]) continue;
+            int32_t k = 0;
+            for (int32_t id : g_.b[blk].nodes) {
+                for_uses(id, [&](int32_t u) { if (on_stack[u]) last_use[(static_cast<uint64_t>(u) << 32) | static_cast<uint32_t>(blk)] = k; });
+                k++;
+            }
+        }
+        // Whether x is live just after y is made.
+        auto live_after = [&](int32_t y, int32_t x) {
+            const int32_t blk = g_.n[y].blk;
+            if (blk < 0 || pos_in_blk[y] < 0) return true;
+            if ((live_out[blk][static_cast<size_t>(x) >> 6] >> (x & 63)) & 1) return true;
+            const Term& t = g_.b[blk].term;
+            if ((t.kind == T::Branch || t.kind == T::Return || t.kind == T::StepBranch) && t.cond == x) return true;
+            if (!on_stack[x] || !cand_blk[blk]) return true;
+            const auto it = last_use.find((static_cast<uint64_t>(x) << 32) | static_cast<uint32_t>(blk));
+            return it != last_use.end() && it->second > pos_in_blk[y];
+        };
+        auto interfere = [&](int32_t x, int32_t y) { return x == y ? false : (live_after(y, x) || live_after(x, y)); };
+        std::vector<std::vector<int32_t>> in_slot(static_cast<size_t>(std::max(nslots_, 0)));
+        for (int32_t id : ids) if (loc_[id].kind == kStack && loc_[id].slot >= 0 && loc_[id].slot < nslots_) in_slot[loc_[id].slot].push_back(id);
+        auto fits = [&](int32_t v, int32_t sl) {
+            for (int32_t o : in_slot[sl]) if (o != v && (g_.n[o].rep != g_.n[v].rep || interfere(o, v))) return false;
+            return true;
+        };
+        auto move_to = [&](int32_t v, int32_t sl) {
+            auto& old = in_slot[loc_[v].slot];
+            old.erase(std::find(old.begin(), old.end(), v));
+            loc_[v].slot = sl;
+            in_slot[sl].push_back(v);
+        };
+        uint32_t merged = 0;
+        for (int32_t blk : order_)
+            for (int32_t ph : g_.b[blk].nodes) {
+                if (g_.n[ph].op != K::Phi) break;
+                if (g_.n[ph].dead || !needs_loc(ph) || loc_[ph].kind != kStack || crosses_step[ph]) continue;
+                for (int32_t in : g_.n[ph].ins) {
+                    if (in < 0 || in == ph || !needs_loc(in) || loc_[in].kind != kStack || crosses_step[in] || loc_[in].slot == loc_[ph].slot) continue;
+                    if (g_.n[in].rep != g_.n[ph].rep || in_slot[loc_[in].slot].size() > 64 || in_slot[loc_[ph].slot].size() > 64) continue;
+                    if (fits(in, loc_[ph].slot)) { move_to(in, loc_[ph].slot); merged++; }
+                    else if (fits(ph, loc_[in].slot)) { move_to(ph, loc_[in].slot); merged++; }
+                }
+            }
+        if (config().log && merged) std::fprintf(stderr, "[opt] %u phi copies made no copy by a shared slot\n", merged);
     }
     auto gpr_index = [&](uint8_t reg) { for (size_t i = 0; i < sizeof(kGprPool) / sizeof(kGprPool[0]); i++) if (kGprPool[i] == reg) return static_cast<int>(i); return -1; };
     in_regs_.clear();
