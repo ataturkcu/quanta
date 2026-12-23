@@ -555,6 +555,7 @@ struct Config {
     bool prim_rt = true;
     bool hoist_cond = true;
     bool lazy_mul_zero = true;
+    bool inline_typed_length = true; // `ta.length` of a typed array the site has answered for is read inline (QUANTA_OPT_INLINE_TYPED_LENGTH)
     bool elem_nonneg = true;        // the same for an array element read's index (QUANTA_OPT_ELEM_NONNEG)      // an integer product asks its factors' signs (for -0) only when it is zero, on the cold side (QUANTA_OPT_LAZY_MUL_ZERO)
     bool typed_nonneg = true;       // a typed array index read only as one is not sign-checked (the access's own compare does it) (QUANTA_OPT_TYPED_NONNEG)
     bool coalesce_slots = true;     // a phi and its input on the stack share a slot where their real lives do not meet (QUANTA_OPT_COALESCE_SLOTS)
@@ -836,6 +837,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_PRIM_RT")) c.prim_rt = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_COND")) c.hoist_cond = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_LAZY_MUL_ZERO")) c.lazy_mul_zero = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPED_LENGTH")) c.inline_typed_length = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ELEM_NONNEG")) c.elem_nonneg = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TYPED_NONNEG")) c.typed_nonneg = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COALESCE_SLOTS")) c.coalesce_slots = std::atoi(e) != 0;
@@ -8657,6 +8659,15 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, u
         // Any other array (one with holes, `new Array(n)`): the length in its header, unless defineProperty gave it a descriptor (Object::get_length).
         if (o->get_type() == Object::ObjectType::Array && !o->has_any_descriptor_override())
             return std::bit_cast<uint64_t>(Value(static_cast<double>(o->get_length())));
+        // A typed array's own length (the getter on its prototype, nothing in the way): asked here, before the site's entries for other shapes are walked.
+        if (o->get_type() == Object::ObjectType::TypedArray && VM::typed_length_ok(o)) {
+            auto* md = const_cast<JitCode::OptUnit::RtDesc*>(d);
+            md->tl_word = o->raw_shape_word();
+            std::memcpy(&md->tl_proto, reinterpret_cast<const char*>(o) + JitObjectLayout::proto(), sizeof(uint64_t));
+            md->tl_pe = Object::proto_epoch();
+            md->tl_de = Object::descriptor_epoch();
+            return std::bit_cast<uint64_t>(Value(static_cast<double>(static_cast<TypedArrayBase*>(o)->length())));
+        }
     }
     // A method read from String.prototype, from what the site has learned (the interpreter's read handler asks this first too).
     if (rv.is_string()) {
@@ -13304,6 +13315,49 @@ inline void Emitter::emit_node(int32_t id) {
             a_.jcc(CC_AE, slow);
             a_.neg64(R11);
             a_.mov_load(RAX, mem_idx(RDX, R11, 8, -static_cast<int32_t>(JitObjectLayout::kElementBase * sizeof(Value))));
+            a_.jmp(*fast_done);
+            a_.bind(slow);
+        }
+        // `ta.length` of a typed array this site has answered for (helper_rt_getnamed's typed answer, remembered in the desc): while the view has the shape and
+        // prototype it had and neither epoch has moved, nothing stands in front of the prototype's length getter, which answers the view's own length.
+        if (n.aux == kRtGetNamed && n.a >= 0 && config().inline_typed_length && reinterpret_cast<const JitCode::OptUnit::RtDesc*>(n.imm)->is_length) {
+            using RD = JitCode::OptUnit::RtDesc;
+            Label& slow = new_label();
+            if (!fast_done) fast_done = &new_label();
+            const Reg o = use_g(n.a, RAX);
+            a_.mov(RDX, o);
+            a_.shr_imm(RDX, 48);
+            a_.cmp32_imm(RDX, kTopObject);
+            a_.jcc(CC_NE, slow);
+            a_.mov(RDX, o);
+            a_.shl_imm(RDX, 16);
+            a_.shr_imm(RDX, 16);
+            a_.mov_imm64(R11, n.imm);
+            a_.mov_load(RAX, mem(RDX, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.cmp_load(RAX, mem(R11, static_cast<int32_t>(offsetof(RD, tl_word))));
+            a_.jcc(CC_NE, slow);
+            a_.mov_load(RAX, mem(RDX, static_cast<int32_t>(JitObjectLayout::proto())));
+            a_.cmp_load(RAX, mem(R11, static_cast<int32_t>(offsetof(RD, tl_proto))));
+            a_.jcc(CC_NE, slow);
+            a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(g_.tv.proto_epoch));
+            a_.mov_load(RAX, mem(RCX, 0));
+            a_.cmp_load(RAX, mem(R11, static_cast<int32_t>(offsetof(RD, tl_pe))));
+            a_.jcc(CC_NE, slow);
+            a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(g_.tv.desc_epoch));
+            a_.mov_load(RAX, mem(RCX, 0));
+            a_.cmp_load(RAX, mem(R11, static_cast<int32_t>(offsetof(RD, tl_de))));
+            a_.jcc(CC_NE, slow);
+            // (a view of a fixed buffer, still attached and with its bytes: its length field is its length)
+            a_.cmp8_mem_imm(mem(RDX, static_cast<int32_t>(JitTypedLayout::length_tracking())), 0);
+            a_.jcc(CC_NE, slow);
+            a_.mov_load(RCX, mem(RDX, static_cast<int32_t>(JitTypedLayout::buffer())));
+            a_.test(RCX, RCX);
+            a_.jcc(CC_E, slow);
+            a_.cmp_mem_imm(mem(RCX, static_cast<int32_t>(JitTypedLayout::buf_fast_data())), 0);
+            a_.jcc(CC_E, slow);
+            a_.mov_load(RAX, mem(RDX, static_cast<int32_t>(JitTypedLayout::length())));
+            a_.cvtsi2sd64(XMM15, RAX);
+            a_.movq_from_xmm(RAX, XMM15);
             a_.jmp(*fast_done);
             a_.bind(slow);
         }

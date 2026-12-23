@@ -242,6 +242,9 @@ struct JitCode {
             const std::string* flags = nullptr;      // (a regular expression literal: name is its pattern)
             // The property-adding store this site did last (helper_rt_setnamed): the shape it started from and ended in, the prototype and the epoch it was valid under.
             Shape* t_from = nullptr; Shape* t_to = nullptr; Object* t_proto = nullptr; uint64_t t_epoch = 0; uint8_t t_type = 0;
+            // A `.length` read that last met a typed array whose own length it could answer (helper_rt_getnamed fills it): the view's shape and prototype
+            // words and the two epochs that held, which the generated code compares before it reads the length itself.
+            uint64_t tl_word = 0, tl_proto = 0, tl_pe = 0, tl_de = 0;
             // A keyed read's own data properties the generated code reads without a call (helper_rt_getkeyed fills it): a table of kKeyWays entries, made when
             // the site first learns one and placed by keyed_way_index, each an ordinary object's shape word, the key's bytes (1 to 16 of them, as their count and
             // two words that between them hold every byte: keyed_key_words) and the slot. Shape word 0: an empty entry. The bytes, not the string: a key made
