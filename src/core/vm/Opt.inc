@@ -165,6 +165,8 @@ struct Node {
 // K::AddI / K::SubI with this imm: the 32-bit result that wraps, with no overflow check (its only reader wanted ToInt32 of the exact sum). (imm is in the value
 // numbering's key: it is never merged with a checked one.)
 constexpr uint64_t kWrapI32 = 0x57524150u;
+// K::LoadElem with this imm2: its index is known to be within the array's elements (Builder::elide_bounds), and it reads with no range check.
+constexpr uint64_t kInBounds = 0x494E424Fu;
 
 enum class T : uint8_t { None, Jump, Branch, Return, StepBranch, Exit, Bail };
 
@@ -551,7 +553,10 @@ struct Config {
     bool spill_cache_fallthrough = true;
     bool hoist_env_by_name = true;
     bool prim_rt = true;
-    bool hoist_cond = true;         // a typed-array view a closure holds is hoisted out of a block not every turn runs too (QUANTA_OPT_HOIST_COND)            // a generic binary operation that met only primitives checks its operands and runs no script (QUANTA_OPT_PRIM_RT)  // a loop's environment read of a name none of its stores writes leaves the loop (QUANTA_OPT_HOIST_ENV_NAME)   // a value just stored to its slot is taken from its register across a block start only the fall-through reaches (QUANTA_OPT_SPILL_FALL)     // a spilled value and a phi it feeds share a stack slot where their lives do not meet (QUANTA_OPT_SHARE_PHI_SLOTS)       // the same for and, or, xor, the shifts and not (QUANTA_OPT_COALESCE_BITS)        // an integer add or subtract takes its first operand's register where that operand's life ends (QUANTA_OPT_COALESCE_ADD)      // a constant receiver with descriptors, none for the name: its own slot read under the descriptor epoch      // a runtime read of an object with descriptors, none for the name, answered from the site's entries          // QUANTA_OPT_PARSEINT_NUM=0: parseInt(x) of a number is the native's call, not computed in the unit
+    bool hoist_cond = true;
+    bool inline_proto_read = true;  // `F.prototype` of a function with its prototype field set is read inline (QUANTA_OPT_INLINE_PROTO)
+    bool forwarder_memo = true;     // `new` of a Class.create forwarder remembers the method it found (QUANTA_OPT_FWD_MEMO)
+    bool elide_bounds = true;       // an element read the loop's own `i < a.length` test guards has no range check (QUANTA_OPT_ELIDE_BOUNDS)         // a typed-array view a closure holds is hoisted out of a block not every turn runs too (QUANTA_OPT_HOIST_COND)            // a generic binary operation that met only primitives checks its operands and runs no script (QUANTA_OPT_PRIM_RT)  // a loop's environment read of a name none of its stores writes leaves the loop (QUANTA_OPT_HOIST_ENV_NAME)   // a value just stored to its slot is taken from its register across a block start only the fall-through reaches (QUANTA_OPT_SPILL_FALL)     // a spilled value and a phi it feeds share a stack slot where their lives do not meet (QUANTA_OPT_SHARE_PHI_SLOTS)       // the same for and, or, xor, the shifts and not (QUANTA_OPT_COALESCE_BITS)        // an integer add or subtract takes its first operand's register where that operand's life ends (QUANTA_OPT_COALESCE_ADD)      // a constant receiver with descriptors, none for the name: its own slot read under the descriptor epoch      // a runtime read of an object with descriptors, none for the name, answered from the site's entries          // QUANTA_OPT_PARSEINT_NUM=0: parseInt(x) of a number is the native's call, not computed in the unit
     bool soft_keyed_seen = true;       // QUANTA_OPT_SOFT_KEYED_SEEN=0: a cautious unit reads every element through the generic keyed read, even where the site has only read dense arrays
     bool keyed_own_desc = true;        // QUANTA_OPT_KEYED_OWN_DESC=0: F[k] of an own property in F's descriptor map stays the generic keyed read
     bool wrap_add = true;              // QUANTA_OPT_WRAP_ADD=0: ToInt32 of a sum of two int32 values stays a double sum and a conversion
@@ -825,6 +830,9 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_ENV_NAME")) c.hoist_env_by_name = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PRIM_RT")) c.prim_rt = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_COND")) c.hoist_cond = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_INLINE_PROTO")) c.inline_proto_read = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_FWD_MEMO")) c.forwarder_memo = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_ELIDE_BOUNDS")) c.elide_bounds = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_LOOSE_BOOL_EQ")) c.loose_bool_eq = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_GLOBAL_STORE")) c.proto_global_store = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_SETTER")) c.proto_setter_call = std::atoi(e) != 0;
@@ -1311,6 +1319,7 @@ private:
     }
     void narrow_integers();
     void compute_ranges();
+    void elide_bounds();
     void hoist_invariants();
     void apply_replacements();
     void lower();
@@ -5438,6 +5447,7 @@ inline void Builder::finalize() {
     hoist_invariants();
     compute_ranges();
     eliminate_dead();
+    if (config().elide_bounds) elide_bounds();
     if (config().thread_same_cond) thread_same_conds();
     if (config().thread_bools) thread_bool_phis();
     if (config().split_conds) split_branch_conds();
@@ -6398,6 +6408,88 @@ inline void Builder::narrow_integers() {
 // overflows, so its result is always an int32), with the loops' phis widened to the end of the range that keeps moving. The emitter asks it three things: whether an
 // index can be negative (it need not test), whether a sum, a difference or a product can leave the int32 range (no overflow test), and whether a product can be a
 // negative zero (both factors are non-negative: no sign test).
+// `for (i = 0; i < a.length; i++) ... a[i]`: the element read the loop's own test guards needs no range check of its own. The read is the first thing with an
+// effect in the block the test's true edge (its only way in) leads to, the length is read in the block of the test with nothing that has an effect after it, and
+// the index has been checked not negative (a NonNegI32 of the index the test compared): between the test and the read the array cannot have shrunk.
+inline void Builder::elide_bounds() {
+    auto unwrap = [&](int32_t x) { x = resolve(x); while (x >= 0 && g_.n[x].op == K::I32ToF64) x = resolve(g_.n[x].a); return x; };
+    auto pure = [&](const Node& nd) {
+        switch (nd.op) {
+        case K::ConstTagged: case K::ConstF64: case K::ConstBool: case K::ConstI32: case K::Phi: case K::CheckObj: case K::CheckShape: case K::CheckDense: case K::CheckNum:
+        case K::CheckI32: case K::NonNegI32: case K::ToIndex: case K::ToI32: case K::I32ToF64: case K::U32ToF64: case K::AddI: case K::SubI: case K::AndI: case K::OrI:
+        case K::XorI: case K::ShlI: case K::SarI: case K::ShrI: case K::CmpI: case K::LtF: case K::GtF: case K::LeF: case K::GeF: case K::ArrayLen: case K::LoadSlot:
+        case K::LoadBfly: case K::Poll: case K::LoadReg: case K::LoadAcc:
+            return true;
+        default: return false;
+        }
+    };
+    uint32_t elided = 0;
+    for (int32_t B : g_.rpo) {
+        const Block& BB = g_.b[B];
+        if (BB.preds.size() != 1) continue;
+        // (Up through blocks that only jump on -- an inlined callee's entry -- with nothing that has an effect in them.)
+        int32_t cur = B, P = BB.preds[0];
+        for (int hops = 0; hops < 4 && g_.b[P].term.kind == T::Jump && g_.b[P].preds.size() == 1; hops++) {
+            bool clean = true;
+            for (int32_t id : g_.b[P].nodes) if (!g_.n[id].dead && !pure(g_.n[id])) { clean = false; break; }
+            if (!clean) break;
+            cur = P;
+            P = g_.b[P].preds[0];
+        }
+        const Term& t = g_.b[P].term;
+        if (t.kind != T::Branch || t.cond < 0 || t.t == t.f) continue;
+        const Node& c = g_.n[resolve(t.cond)];
+        int32_t idx = -1, len = -1;
+        const bool on_true = t.t == cur;
+        // (a < b taken, a > b taken, a >= b not taken, a <= b not taken)
+        int lt = -1;
+        if (c.op == K::CmpI) lt = static_cast<int>(c.aux);
+        else if (c.op == K::LtF) lt = 0;
+        else if (c.op == K::GtF) lt = 1;
+        else if (c.op == K::GeF) lt = 3;
+        else if (c.op == K::LeF) lt = 2;
+        else continue;
+        if ((lt == 0 && on_true) || (lt == 3 && !on_true)) { idx = unwrap(c.a); len = unwrap(c.b); }
+        else if ((lt == 1 && on_true) || (lt == 2 && !on_true)) { idx = unwrap(c.b); len = unwrap(c.a); }
+        else continue;
+        if (idx < 0 || len < 0 || g_.n[len].op != K::ArrayLen) continue;
+        const int32_t arr = resolve(g_.n[len].a);
+        // Nothing with an effect after the length is read: in its block, and in the blocks (each the only way into the next) from it to the test.
+        const int32_t LB = g_.n[len].blk;
+        bool ok = true;
+        int32_t X = P;
+        for (int hops = 0; X != LB; hops++) {
+            if (hops >= 4 || g_.b[X].preds.size() != 1) { ok = false; break; }
+            for (int32_t id : g_.b[X].nodes) if (!g_.n[id].dead && !pure(g_.n[id])) { ok = false; break; }
+            if (!ok) break;
+            const int32_t up = g_.b[X].preds[0];
+            if (g_.b[up].term.kind != T::Jump && !(up == LB && g_.b[up].term.kind == T::Branch)) { ok = false; break; }
+            X = up;
+        }
+        if (!ok) continue;
+        bool after = false;
+        for (int32_t id : g_.b[LB].nodes) {
+            if (id == len) { after = true; continue; }
+            if (after && !g_.n[id].dead && !pure(g_.n[id])) { ok = false; break; }
+        }
+        if (!ok || !after) continue;
+        bool nonneg = g_.n[idx].rep == Rep::I32 && g_.n[idx].rlo >= 0;
+        for (int32_t id : BB.nodes) {
+            Node& nd = g_.n[id];
+            if (nd.dead) continue;
+            if (nd.op == K::NonNegI32 && resolve(nd.a) == idx) { nonneg = true; continue; }
+            if (nd.op == K::LoadElem && resolve(nd.a) == arr) {
+                const int32_t bi = resolve(nd.b);
+                const bool same = bi == idx || (g_.n[bi].op == K::NonNegI32 && resolve(g_.n[bi].a) == idx && (nonneg = true));
+                if (same && nonneg) { nd.imm2 = kInBounds; elided++; }
+                break;
+            }
+            if (!pure(nd)) break;
+        }
+    }
+    if (config().log && elided) std::fprintf(stderr, "[opt] %u element reads need no range check\n", elided);
+}
+
 inline void Builder::compute_ranges() {
     const size_t nn = g_.n.size();
     struct R { int64_t lo, hi; bool def; };
@@ -8126,21 +8218,42 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                 const uint32_t fwd_apply_pc = kFwdApplyPc;
                 const std::string& name = *nc0->names[fwd_name];
                 Function* method = nullptr;
-                bool plain_chain = true;
-                for (Object* o = proto; o && plain_chain && !method; o = o->get_prototype_raw()) {
-                    Shape* sh = o->get_shape();
-                    if (!sh || o->has_descriptor_override(name)) { plain_chain = false; break; }
-                    const int32_t slot = sh->find_slot(name);
-                    if (slot < 0) continue;
-                    if (sh->is_accessor_slot(name)) { plain_chain = false; break; }
-                    const Value* sv = o->get_shape_slot_unchecked(static_cast<uint32_t>(slot));
-                    if (!sv || !sv->is_function()) { plain_chain = false; break; }
-                    method = sv->as_function();
-                }
-                // (`apply` the realm's own: what the forwarder's own `.apply` read has learned, as the tier asks it -- via_apply_pristine_in)
                 bool apply_ok = false;
-                if (plain_chain && method && !method->is_native() && !method->bound()) {
-                    apply_ok = via_apply_pristine_in(*nc0, fwd_apply_pc, Value(method));
+                // What the walk below found for this constructor the last time, while nothing it rests on has moved: the prototype and its shape (a property
+                // added to it, or to an object further up, moves the shape or the prototype epoch), the descriptor epoch, and the method still in the slot it was
+                // found in, with the shape it had (what `.apply` was looked up on).
+                struct FwdMemo { const Function* fn; const void* nc; const Object* proto; uint64_t proto_word, pep, dep; const Object* holder; uint32_t slot; const Function* method; uint64_t method_word; };
+                static thread_local FwdMemo memo[64];
+                FwdMemo& m = memo[(reinterpret_cast<uintptr_t>(fn) >> 4) & 63];
+                const uint64_t pep = Object::proto_epoch(), dep = Object::descriptor_epoch();
+                if (config().forwarder_memo && m.fn == fn && m.nc == nc0 && m.proto == proto && m.proto_word == proto->raw_shape_word() && m.pep == pep && m.dep == dep) {
+                    const Value* sv = m.holder->get_shape_slot_unchecked(m.slot);
+                    if (sv && sv->is_function() && sv->as_function() == m.method && m.method->raw_shape_word() == m.method_word) {
+                        method = sv->as_function();
+                        apply_ok = true;
+                    }
+                }
+                if (!apply_ok) {
+                    bool plain_chain = true;
+                    Object* holder = nullptr;
+                    int32_t hslot = -1;
+                    for (Object* o = proto; o && plain_chain && !method; o = o->get_prototype_raw()) {
+                        Shape* sh = o->get_shape();
+                        if (!sh || o->has_descriptor_override(name)) { plain_chain = false; break; }
+                        const int32_t slot = sh->find_slot(name);
+                        if (slot < 0) continue;
+                        if (sh->is_accessor_slot(name)) { plain_chain = false; break; }
+                        const Value* sv = o->get_shape_slot_unchecked(static_cast<uint32_t>(slot));
+                        if (!sv || !sv->is_function()) { plain_chain = false; break; }
+                        method = sv->as_function();
+                        holder = o;
+                        hslot = slot;
+                    }
+                    // (`apply` the realm's own: what the forwarder's own `.apply` read has learned, as the tier asks it -- via_apply_pristine_in)
+                    if (plain_chain && method && !method->is_native() && !method->bound()) {
+                        apply_ok = via_apply_pristine_in(*nc0, fwd_apply_pc, Value(method));
+                    }
+                    if (apply_ok && holder) m = FwdMemo{fn, nc0, proto, proto->raw_shape_word(), pep, dep, holder, static_cast<uint32_t>(hslot), method, method->raw_shape_word()};
                 }
                 if (apply_ok) {
                     const uint32_t hint = fn->get_construct_slot_hint();
@@ -13047,6 +13160,27 @@ inline void Emitter::emit_node(int32_t id) {
             a_.jmp(*fast_done);
             a_.bind(slow);
         }
+        // `F.prototype` of a function whose prototype is its field (`Vector.prototype.subtract(a, b)` in a hot method): the field, with no call (helper_rt_getnamed's
+        // first answer for it). A function whose field is not set yet (pending, or not an object) goes the general way.
+        if (n.aux == kRtGetNamed && n.a >= 0 && config().inline_proto_read && reinterpret_cast<const JitCode::OptUnit::RtDesc*>(n.imm)->is_prototype) {
+            Label& slow = new_label();
+            if (!fast_done) fast_done = &new_label();
+            const Reg o = use_g(n.a, RAX);
+            a_.mov(RDX, o);
+            a_.shr_imm(RDX, 48);
+            a_.cmp32_imm(RDX, kTopFunction);
+            a_.jcc(CC_NE, slow);
+            a_.mov(RDX, o);
+            a_.shl_imm(RDX, 16);
+            a_.shr_imm(RDX, 16);
+            a_.mov_load(RAX, mem(RDX, static_cast<int32_t>(JitObjectLayout::function_prototype())));
+            a_.test(RAX, RAX);
+            a_.jcc(CC_E, slow);
+            a_.mov_imm64(RCX, static_cast<uint64_t>(kTopObject) << 48);
+            a_.or_(RAX, RCX);
+            a_.jmp(*fast_done);
+            a_.bind(slow);
+        }
         // `arr[i] = v` with i an index inside a verified dense array's elements: the store and its barrier here, before anything is saved (what the helper's
         // dense_element_store_slot would do for it). Anything else, an append included, is the helper's.
         if (n.aux == kRtSetKeyed && n.a >= 0 && n.b >= 0 && n.c >= 0 && config().rt_dense_store) {
@@ -15567,8 +15701,10 @@ inline void Emitter::emit_node(int32_t id) {
         const Reg i = use_g(n.b, RCX);
         const Reg d = def_g(id, RAX);
         a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
-        a_.cmp32_load(i, mem(RDX, -static_cast<int32_t>(JitObjectLayout::kExtrasBack) + static_cast<int32_t>(JitObjectLayout::kElementsLengthOff)));
-        a_.jcc(CC_AE, deopt_label(n.state));
+        if (n.imm2 != kInBounds) {
+            a_.cmp32_load(i, mem(RDX, -static_cast<int32_t>(JitObjectLayout::kExtrasBack) + static_cast<int32_t>(JitObjectLayout::kElementsLengthOff)));
+            a_.jcc(CC_AE, deopt_label(n.state));
+        }
         if (i != RCX) a_.mov32(RCX, i);
         a_.neg64(RCX);
         a_.mov_load(d, mem_idx(RDX, RCX, 8, -static_cast<int32_t>(JitObjectLayout::kElementBase * sizeof(Value))));
