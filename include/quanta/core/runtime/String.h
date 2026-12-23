@@ -325,6 +325,9 @@ public:
     // The same of bytes the caller knows to be ASCII: the cell starts out knowing it (its length in UTF-16 units is its size, with no scan).
     static String* make_flat_ascii(const char* bytes, size_t len) { return make_flat_parts(bytes, len, nullptr, 0, true); }
     static String* make_flat_string(std::string&& s);
+    // The same for text whose length in UTF-16 units the caller already counted (a replace that cut it out of a subject it had decoded): the cell starts
+    // out knowing it, so the first `.length` read does not walk the bytes. `ascii` when the caller knows every byte is below 0x80.
+    static String* make_flat_known(std::string&& s, size_t units, bool ascii);
     // A view of `parent`'s bytes [byte_offset, byte_offset + byte_len), or a
     // plain flat copy when the range is too short to be worth pinning the
     // parent. `parent` is flattened first, so the view always names real

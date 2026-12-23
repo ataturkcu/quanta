@@ -529,6 +529,15 @@ String* String::make_flat_string(std::string&& s) {
     return new String(std::move(s));
 }
 
+String* String::make_flat_known(std::string&& s, size_t units, bool ascii) {
+    String* r = make_flat_parts(s.data(), s.size(), nullptr, 0, ascii);
+    if (!r) r = new String(std::move(s));
+    if (ascii) r->ascii_ = 1;
+    // (Joining the halves of a surrogate pair, which the constructor may do, leaves the count of UTF-16 units as it was.)
+    if (units < UINT32_MAX) r->utf16_len_ = static_cast<uint32_t>(units);
+    return r;
+}
+
 bool String::jit_layout(JitLayout& out) {
     // Each field is set alone in a zeroed cell and the one byte that changed is the answer; anything else (a field across two bytes, no change) says no.
     auto probe = [](auto set, uint32_t& off, uint8_t& mask) {
@@ -868,7 +877,10 @@ std::u16string_view String::utf16_units(uint64_t* id) const {
     victim->owner = nullptr;
     if (evicted) evicted->in_side_cache_ = evicted->still_cached_elsewhere();
     victim->owner = this;
-    victim->units = wtf8_to_utf16(s);
+    // Decoded into the way's own buffer: a new one is zero-filled first, all of it, and the way's last subject is usually about this one's size.
+    // (Let go of first when it is far larger than this subject needs.)
+    if (victim->units.capacity() > 2 * s.size() + 4096) std::u16string().swap(victim->units);
+    victim->units.resize(wtf8_decode_into(s, victim->units));
     victim->id = ++g_units_next_id;
     victim->used = ++g_units_tick;
     in_side_cache_ = true;

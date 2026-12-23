@@ -2955,6 +2955,15 @@ struct UnitByteCursor {
     bool seek(size_t target, size_t& at) {
         if (!ok || target < unit) return ok = false;
         while (unit < target) {
+            // Eight ASCII bytes are eight units: skipped a word at a time while the target is that far.
+            while (target - unit >= 8 && byte + 8 <= size) {
+                uint64_t w;
+                std::memcpy(&w, bytes + byte, 8);
+                if (w & 0x8080808080808080ull) break;
+                unit += 8;
+                byte += 8;
+            }
+            if (unit == target) break;
             if (byte >= size) return ok = false;
             const unsigned char c = bytes[byte];
             if (c < 0x80) { unit++; byte++; continue; }
@@ -2978,8 +2987,8 @@ struct UnitByteCursor {
 }  // namespace
 
 bool RegExp::replace_all_literal(const std::string& str, const std::string& replacement,
-                                 std::string& out, const String* cell) {
-    if (!global_ || sticky_) return false;
+                                 std::string& out, const String* cell, size_t* out_units, bool first_only) {
+    if (sticky_ || global_ == first_only) return false;
     if (backtrack_engine_) return false;   // PCRE2 path only; the fallback keeps exec's
     if (!code_) return false;
     resource_exhausted_ = false;
@@ -3009,6 +3018,7 @@ bool RegExp::replace_all_literal(const std::string& str, const std::string& repl
     if (!md) return false;
 
     out.clear();
+    size_t matched_units = 0, matches = 0;     // (for out_units: the subject's units, less those matched, plus the replacement's for each match)
     std::vector<size_t> last_match_pairs;   // the last match, for the legacy statics
     size_t copied = 0;   // how much of `orig` is already in `out`
     size_t pos = 0;      // where the next search starts
@@ -3021,7 +3031,10 @@ bool RegExp::replace_all_literal(const std::string& str, const std::string& repl
         last_match_pairs.assign(ov, ov + pcre2_get_ovector_count(md) * 2);
         append_piece(copied, ms);
         out += replacement;
+        matched_units += me - ms;
+        matches++;
         copied = me;
+        if (first_only) break;
         if (me != ms) {
             pos = me;
             continue;
@@ -3037,9 +3050,10 @@ bool RegExp::replace_all_literal(const std::string& str, const std::string& repl
         }
     }
     append_piece(copied, orig.size());
+    if (out_units) *out_units = orig.size() - matched_units + (matches ? matches * Quanta::utf16_length(replacement) : 0);
     if (!last_match_pairs.empty()) note_legacy_match(str, nullptr, last_match_pairs.data(), last_match_pairs.size() / 2);
-    // The general path leaves it here too: the exec that finally fails resets it.
-    last_index_ = 0;
+    // The general path leaves it here too: the exec that finally fails resets it. (A non-global pattern's exec neither reads nor writes it.)
+    if (!first_only) last_index_ = 0;
     return true;
 }
 
@@ -3302,7 +3316,8 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
             }
             return Value(String::make_slice(const_cast<String*>(cell), from, n));
         }
-        return Value(slice(from, to));
+        // (Its length in units is known here: a `.length` read of the capture does not walk its bytes.)
+        return Value(String::make_flat_known(slice(from, to), to - from, false));
     };
 
     // ArrayCreate(n): the match result is a genuine Array (RegExpBuiltinExec step 24), not a plain object.
