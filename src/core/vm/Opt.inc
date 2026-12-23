@@ -554,6 +554,7 @@ struct Config {
     bool hoist_env_by_name = true;
     bool prim_rt = true;
     bool hoist_cond = true;
+    bool bool_bits = true;          // a bit operation on booleans is an integer operation (QUANTA_OPT_BOOL_BITS)
     bool inline_proto_read = true;  // `F.prototype` of a function with its prototype field set is read inline (QUANTA_OPT_INLINE_PROTO)
     bool forwarder_memo = true;     // `new` of a Class.create forwarder remembers the method it found (QUANTA_OPT_FWD_MEMO)
     bool elide_bounds = true;       // an element read the loop's own `i < a.length` test guards has no range check (QUANTA_OPT_ELIDE_BOUNDS)         // a typed-array view a closure holds is hoisted out of a block not every turn runs too (QUANTA_OPT_HOIST_COND)            // a generic binary operation that met only primitives checks its operands and runs no script (QUANTA_OPT_PRIM_RT)  // a loop's environment read of a name none of its stores writes leaves the loop (QUANTA_OPT_HOIST_ENV_NAME)   // a value just stored to its slot is taken from its register across a block start only the fall-through reaches (QUANTA_OPT_SPILL_FALL)     // a spilled value and a phi it feeds share a stack slot where their lives do not meet (QUANTA_OPT_SHARE_PHI_SLOTS)       // the same for and, or, xor, the shifts and not (QUANTA_OPT_COALESCE_BITS)        // an integer add or subtract takes its first operand's register where that operand's life ends (QUANTA_OPT_COALESCE_ADD)      // a constant receiver with descriptors, none for the name: its own slot read under the descriptor epoch      // a runtime read of an object with descriptors, none for the name, answered from the site's entries          // QUANTA_OPT_PARSEINT_NUM=0: parseInt(x) of a number is the native's call, not computed in the unit
@@ -830,6 +831,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_ENV_NAME")) c.hoist_env_by_name = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PRIM_RT")) c.prim_rt = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_COND")) c.hoist_cond = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_BOOL_BITS")) c.bool_bits = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_PROTO")) c.inline_proto_read = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_FWD_MEMO")) c.forwarder_memo = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ELIDE_BOUNDS")) c.elide_bounds = std::atoi(e) != 0;
@@ -1682,6 +1684,8 @@ inline int32_t Builder::num(int32_t x) {
 inline int32_t Builder::to_i32(int32_t x) {
     const int32_t r = resolve(x);
     if (r >= 0 && (g_.n[r].op == K::I32ToF64 || g_.n[r].op == K::U32ToF64) && g_.n[resolve(g_.n[r].a)].rep == Rep::I32) return resolve(g_.n[r].a);
+    // (a boolean widened by a bit operation: its 0 or 1 is the integer)
+    if (r >= 0 && g_.n[r].op == K::I32ToF64 && g_.n[resolve(g_.n[r].a)].rep == Rep::Bool) return resolve(g_.n[r].a);
     return guarded(K::ToI32, Rep::I32, x);
 }
 
@@ -2062,7 +2066,16 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
     static const bool use_types = !std::getenv("QUANTA_OPT_TYPES") || std::getenv("QUANTA_OPT_TYPES")[0] != '0';
     if (can_generic_set && use_types && F().chunk->saw_odd_operand(pc)) generic_keyed_set = true;
     // (At a for-of step, only bit 0: bit 1 alone says a single string walked in the index form, which the step's own case takes.)
-    if (use_types && !generic_keyed_set && F().chunk->saw_odd_operand(pc) && !(op == Op::IteratorNextOrJump && F().chunk->odd_bits(pc) == 2 && config().str_iter)) {
+    // A bit operation on comparisons (`(a < b) | (c > d)`, which asm.js code makes of `||`): its operands are booleans and doubles the unit made itself, whatever
+    // the interpreter met, so it needs no speculation and is made as an integer operation.
+    auto bool_bits = [&]() {
+        if (!config().bool_bits || (op != Op::BitAnd && op != Op::BitOr && op != Op::BitXor)) return false;
+        const uint32_t r = reg(pc + 1);
+        if (!ok_reg(r)) return false;
+        const Rep ra = g_.n[resolve(value(r))].rep, rb = g_.n[resolve(value(acc()))].rep;
+        return (ra == Rep::Bool || ra == Rep::F64) && (rb == Rep::Bool || rb == Rep::F64) && (ra == Rep::Bool || rb == Rep::Bool);
+    };
+    if (use_types && !generic_keyed_set && F().chunk->saw_odd_operand(pc) && !(op == Op::IteratorNextOrJump && F().chunk->odd_bits(pc) == 2 && config().str_iter) && !bool_bits()) {
         switch (op) {
         case Op::Add: case Op::Sub: case Op::Mul: case Op::Div: case Op::Mod: case Op::BitAnd: case Op::BitOr: case Op::BitXor: case Op::Shl: case Op::Sar: case Op::Shr:
         case Op::TestLt: case Op::TestGt: case Op::TestLe: case Op::TestGe: case Op::TestStrictEq: case Op::TestStrictNe: case Op::Inc: case Op::Dec: case Op::GetKeyed: case Op::SetKeyed: case Op::GetIterator: case Op::IteratorNextOrJump: return false;
@@ -2195,7 +2208,12 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         const uint32_t r = reg(pc + 1);
         if (!ok_reg(r)) return false;
         int32_t a, b;
-        if (!number_operands(value(r), value(acc()), a, b)) return false;
+        if (bool_bits()) {
+            // (a boolean is 0 or 1 in its register, as an int32 is: widened to the double the operation reads, which to_i32 takes back off)
+            auto widen = [&](int32_t x) { x = resolve(x); return g_.n[x].rep == Rep::Bool ? emit(K::I32ToF64, Rep::F64, x) : x; };
+            a = widen(value(r));
+            b = widen(value(acc()));
+        } else if (!number_operands(value(r), value(acc()), a, b)) return false;
         const int32_t ia = to_i32(a);
         const int32_t ib = to_i32(b);
         K k = K::AndI;
