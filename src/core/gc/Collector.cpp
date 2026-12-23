@@ -1412,7 +1412,10 @@ size_t run_sweep(bool minor) {
     pure_blocks.clear();
     static const bool prof_sweep = env_flag("QUANTA_GC_PROFILE");
     const auto sweep_t0 = std::chrono::steady_clock::now();
-    Heap::collect_dead_cells(dead, pure_blocks, minor);
+    static const bool poison_now = env_flag("QUANTA_GC_POISON");
+    static const bool eager_pure = [] { const char* e = std::getenv("QUANTA_GC_EAGER_PURE"); return !e || std::atoi(e) != 0; }();
+    size_t freed_now = 0;
+    Heap::collect_dead_cells(dead, pure_blocks, minor, eager_pure && !poison_now ? &freed_now : nullptr);
     const auto sweep_t1 = std::chrono::steady_clock::now();
     size_t dead_by_type[32] = {};
     size_t dead_by_kind[kNumCellKinds] = {};
@@ -1547,7 +1550,7 @@ size_t run_sweep(bool minor) {
     }
     const auto sweep_t2 = std::chrono::steady_clock::now();
     const size_t pure_blocks_count = pure_blocks.size();
-    const size_t pure_freed = Heap::free_pure_dead(pure_blocks);
+    const size_t pure_freed = Heap::free_pure_dead(pure_blocks) + freed_now;
     const size_t swept = dead.size() + pure_freed;
     pure_blocks.clear();
     if (prof_sweep) {

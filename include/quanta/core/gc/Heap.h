@@ -250,7 +250,9 @@ public:
     // to look everywhere.
     // The cells whose destruction has to be run (and freed one by one); the blocks of pure cells are handed over in `pure_blocks` instead, to be freed by
     // free_pure_dead() once the destructors are done.
-    static void collect_dead_cells(std::vector<DeadCell>& out, std::vector<HeapBlock*>& pure_blocks, bool minor_only);
+    // `freed_now`, when given: a pure block with no cell to destroy has its dead cells freed by bitmap here, as it is passed (its header read once), and the count
+    // added there; only the blocks with destructors to run first go to `pure_blocks`.
+    static void collect_dead_cells(std::vector<DeadCell>& out, std::vector<HeapBlock*>& pure_blocks, bool minor_only, size_t* freed_now = nullptr);
     static size_t free_pure_dead(const std::vector<HeapBlock*>& pure_blocks);
     // Empties the dirty list and re-seeds it with the blocks allocation is
     // currently pointed at. Must run before rebuild_allocation_candidates,

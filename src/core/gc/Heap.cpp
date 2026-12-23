@@ -909,11 +909,17 @@ void Heap::for_each_cell(const std::function<void(void*, CellKind, bool)>& fn) {
     }
 }
 
-void Heap::collect_dead_cells(std::vector<DeadCell>& out, std::vector<HeapBlock*>& pure_blocks, bool minor_only) {
+void Heap::collect_dead_cells(std::vector<DeadCell>& out, std::vector<HeapBlock*>& pure_blocks, bool minor_only, size_t* freed_now) {
     for (Heap* heap : thread_heaps()) {
-        auto sweep_block = [&out, &pure_blocks](HeapBlock* b) {
+        auto sweep_block = [&out, &pure_blocks, freed_now](HeapBlock* b) {
             // A block of pure cells is freed by its bitmaps after the destructors have run: not one of its cells is read.
             // Only what went impure has a destructor to run; every other dead cell is freed with the rest by bitmap.
+            // (One with nothing to destroy is freed now: what runs before the destructors asks a cell's mark, which this leaves as it is, and nothing is allocated
+            // until the sweep is over.)
+            if (freed_now && b->fast_sweepable() && !b->has_impure_cells()) {
+                *freed_now += b->free_dead_bits();
+                return;
+            }
             if (b->fast_sweepable()) {
                 pure_blocks.push_back(b);
                 if (b->has_impure_cells()) {
