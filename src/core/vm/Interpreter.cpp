@@ -372,6 +372,21 @@ inline bool add_strings_fast(const Value& l, const Value& r, Value& out) {
             out = Value(String::concat_number(r.as_string(), l.as_number(), true));
             return true;
         }
+        // Two strings compared (`ch < 'a'`, a sort's comparator): by their code units, which for two ASCII strings is the order of their bytes.
+        if (op != BinOp::ADD && op != BinOp::SUBTRACT && op != BinOp::MULTIPLY && l.is_string() && r.is_string()) {
+            const String* ls = l.as_string();
+            const String* rs = r.as_string();
+            if (ls->is_link() || rs->is_link() || !ls->is_ascii() || !rs->is_ascii()) return false;
+            const std::string& a = ls->str();
+            const std::string& b = rs->str();
+            const int c = a.compare(b);
+            switch (op) {
+            case BinOp::LESS_THAN: out = Value(c < 0); return true;
+            case BinOp::GREATER_THAN: out = Value(c > 0); return true;
+            case BinOp::LESS_EQUAL: out = Value(c <= 0); return true;
+            default: out = Value(c >= 0); return true;
+            }
+        }
         auto number = [](const Value& v, double& n) {
             if (v.is_number()) n = v.as_number();
             else if (v.is_boolean()) n = v.as_boolean() ? 1.0 : 0.0;
