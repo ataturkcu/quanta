@@ -337,6 +337,12 @@ bool Heap::survives_sweep(const void* cell) {
     return true;
 }
 
+namespace {
+// What a cell of this kind counts for against the budget. An environment is a scope's worth of bindings that nearly always dies young, and a minor frees it for the
+// price of a bit in a bitmap: charged in full it would make collections come several times as often as for the same program with the scopes left to their owners.
+inline size_t charged_bytes(CellKind kind, size_t bytes) { return kind == CellKind::Environment ? (bytes + 3) / 4 : bytes; }
+}
+
 void* Heap::allocate_in_lane(size_t size, CellKind kind, HeapSegment segment, bool pure) {
     if (size == 0) size = 1;
     size_t cls = size_class_index(size);
@@ -354,13 +360,32 @@ void* Heap::allocate_in_lane(size_t size, CellKind kind, HeapSegment segment, bo
         __builtin_prefetch(reinterpret_cast<char*>(top) + 256, 1, 3);
         return reinterpret_cast<void*>(top);
     }
+    if (void* p = lab_step(l, kind, cls)) return p;
     return refill_lab(kind, segment, cls, lane, pure);
 }
 
-namespace {
-// What a cell of this kind counts for against the budget. An environment is a scope's worth of bindings that nearly always dies young, and a minor frees it for the
-// price of a bit in a bitmap: charged in full it would make collections come several times as often as for the same program with the scopes left to their owners.
-inline size_t charged_bytes(CellKind kind, size_t bytes) { return kind == CellKind::Environment ? (bytes + 3) / 4 : bytes; }
+// A run used up in a block whose free slots are scattered (what a minor leaves where young cells alternate with ones that died): the next run is taken from the
+// same bitmap word, after this one, while the budget has room for it, without closing the buffer (refill_lab's work). The block is on the dirty list already (it
+// was put there when the run was carved, and only a collection, which closes every buffer, empties that list). Null when there is no such run: refill_lab then.
+// Out of line and small, so the common case in allocate_in_lane saves nothing for it. QUANTA_LAB_STEP=0 turns it off.
+[[gnu::noinline]] void* Heap::lab_step(Lab& l, CellKind kind, size_t cls) {
+    static const bool on = [] { const char* e = std::getenv("QUANTA_LAB_STEP"); return !e || std::atoi(e) != 0; }();
+    HeapBlock* b = l.block;
+    if (!on || !b || l.top != l.limit || l.end_idx <= l.start_idx) return nullptr;
+    const size_t cs = kSizeClasses[cls];
+    const size_t charge = charged_bytes(kind, cs) ? charged_bytes(kind, cs) : 1;
+    const size_t used = charged_bytes(kind, (l.end_idx - l.start_idx) * cs);
+    // (room for the run just used, charged now, and for a whole word's worth after it: otherwise refill_lab holds the next run to the budget)
+    if (g_bytes_since_gc + used + 64 * charge >= gc_budget()) return nullptr;
+    uint32_t ns, ne;
+    if (!b->commit_and_next(l.start_idx, l.end_idx, HeapBlock::kMaxSlots, ns, ne)) return nullptr;
+    g_bytes_since_gc += used;
+    l.start = b->cell_at(ns);
+    l.limit = b->cell_at(ne);
+    l.top = l.start + cs;
+    l.start_idx = ns;
+    l.end_idx = ne;
+    return l.start;
 }
 
 // The cells handed out of the buffer made allocated in its block, and charged: the buffer is empty again.
@@ -453,6 +478,7 @@ void Heap::close_lab_of(HeapBlock* block) {
     l.start = block->cell_at(s);
     l.limit = block->cell_at(e);
     l.top = l.start + cs;
+    l.start_idx = s; l.end_idx = e;
     __builtin_prefetch(l.start + 256, 1, 3);
     return l.start;
 }

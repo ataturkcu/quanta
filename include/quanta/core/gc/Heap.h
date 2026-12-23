@@ -77,6 +77,7 @@ public:
         char* limit = nullptr;
         char* start = nullptr;
         HeapBlock* block = nullptr;
+        uint32_t start_idx = 0, end_idx = 0;   // the run's slots in its block
     };
     static constexpr size_t jit_lab_top_offset() { return offsetof(Lab, top); }
     static constexpr size_t jit_lab_limit_offset() { return offsetof(Lab, limit); }
@@ -344,6 +345,7 @@ private:
     static size_t size_class_index(size_t size);
     HeapBlock* fresh_block(CellKind kind, HeapSegment segment, size_t cls, bool pure);
     void* refill_lab(CellKind kind, HeapSegment segment, size_t cls, size_t lane, bool pure);
+    void* lab_step(Lab& l, CellKind kind, size_t cls);
     void close_lab(Lab& l, CellKind kind);
     void close_labs();
     void* allocate_large(size_t size, CellKind kind);
