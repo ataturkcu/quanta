@@ -458,7 +458,8 @@ inline const KeyIcLayout& keyic_layout() noexcept {
     return l;
 }
 constexpr uint64_t kRtPrimOnly = 0x5052494D;     // (imm2 of a generic binary operation made for primitives only: see Builder::generic_op)
-constexpr uint64_t kRtConcat3 = 0x43415433;      // (imm2 of `x + y + z` made one operation: see Builder::fuse_concats)
+constexpr uint64_t kRtConcat3 = 0x43415433;      // (imm2 of `x + y + z` made one operation, its operands in ins: see Builder::fuse_concats)
+constexpr size_t kConcatMax = 8;                  // (the most operands such an operation takes)
 constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8, kRtIterClose = 9, kRtSetKeyed = 10, kRtUnary = 11, kRtDefineOwn = 12, kRtSetFnName = 13, kRtFinComputed = 14, kRtNameComputed = 15, kRtToPropKey = 16;
 constexpr uint64_t kStatusFinished = 0, kStatusRethrow = 1, kStatusResume = 2, kStatusDeopt = 3;
 constexpr uint64_t kStatusThrew = 4;      // (a native unit) it finished with an exception pending in the context
@@ -6605,7 +6606,9 @@ inline void Builder::fuse_concats() {
             if (!is_add(x)) continue;
             const int32_t yid = resolve(x.a);
             Node& y = g_.n[yid];
-            if (!is_add(y) || y.blk != x.blk || y.state == x.state) continue;
+            // (y an addition, or additions made one here already: `a + b + c + d`, up to kConcatMax operands)
+            const bool y_fused = !y.dead && y.op == K::Rt && y.aux == kRtBinary && y.imm2 == kRtConcat3 && y.ins.size() < kConcatMax;
+            if ((!is_add(y) && !y_fused) || y.blk != x.blk || y.state == x.state) continue;
             uint32_t own = 1;     // (x reads it)
             if (resolve(x.b) == yid) continue;
             if (state_users[x.state] == 1) for (int32_t v : state_vals[x.state]) if (v >= 0 && resolve(v) == yid) own++;
@@ -6619,18 +6622,20 @@ inline void Builder::fuse_concats() {
                 if (!m.dead && !quiet(m)) break;
             }
             if (!ok || yi >= xi) continue;
-            x.c = x.b;
-            x.a = y.a;
-            x.b = y.b;
+            std::vector<int32_t> ops = y_fused ? y.ins : std::vector<int32_t>{resolve(y.a), resolve(y.b)};
+            ops.push_back(resolve(x.b));
+            x.ins = std::move(ops);
+            x.a = x.b = x.c = -1;
             x.state = y.state;
             x.ofn = y.ofn;
             x.opc = y.opc;
             x.imm2 = kRtConcat3;
             y.dead = true;
+            y.ins.clear();
             fused++;
         }
     }
-    if (config().log && fused) std::fprintf(stderr, "[opt] %u additions of three operands made one\n", fused);
+    if (config().log && fused) std::fprintf(stderr, "[opt] %u additions made one with the one before\n", fused);
 }
 
 inline void Builder::compute_ranges() {
@@ -8639,18 +8644,24 @@ inline uint64_t concat3_add(Value x, Value y, bool& fail) noexcept {
     fail = true;
     return 0;
 }
-inline QUANTA_JIT_ABI uint64_t helper_str_concat3(uint64_t a, uint64_t b, uint64_t c) noexcept {
-    const Value va = std::bit_cast<Value>(a), vb = std::bit_cast<Value>(b), vc = std::bit_cast<Value>(c);
-    if (va.is_string() && vb.is_string() && vc.is_string()) {
-        String* x = va.as_string(); String* y = vb.as_string(); String* z = vc.as_string();
-        if (x->byte_size() + y->byte_size() + z->byte_size() > String::kMaxBytes) return kTdzBits;
-        return std::bit_cast<uint64_t>(Value(String::make_concat3(x, y, z)));
+inline QUANTA_JIT_ABI uint64_t helper_str_concatn(const uint64_t* v, uint64_t n) noexcept {
+    bool all_str = true;
+    size_t bytes = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        const Value x = std::bit_cast<Value>(v[i]);
+        if (!x.is_string()) { all_str = false; break; }
+        bytes += x.as_string()->byte_size();
+    }
+    if (all_str) {
+        if (bytes > String::kMaxBytes) return kTdzBits;
+        String* parts[kConcatMax];
+        for (uint64_t i = 0; i < n; i++) parts[i] = std::bit_cast<Value>(v[i]).as_string();
+        return std::bit_cast<uint64_t>(Value(String::make_concat_n(parts, static_cast<size_t>(n))));
     }
     bool fail = false;
-    const uint64_t ab = concat3_add(va, vb, fail);
-    if (fail) return kTdzBits;
-    const uint64_t r = concat3_add(std::bit_cast<Value>(ab), vc, fail);
-    return fail ? kTdzBits : r;
+    uint64_t acc = v[0];
+    for (uint64_t i = 1; i < n && !fail; i++) acc = concat3_add(std::bit_cast<Value>(acc), std::bit_cast<Value>(v[i]), fail);
+    return fail ? kTdzBits : acc;
 }
 // The unary operators the unit has no numbers for (kRtUnary; imm is the root pc above the kind): -x, +x, the numeric conversion, a template literal's piece.
 // As the interpreter's handlers do them.
@@ -13201,9 +13212,10 @@ inline void Emitter::emit_node(int32_t id) {
     case K::Rt: {
         const int32_t area = native_args_ * 8;
         if (n.aux == kRtBinary && n.imm2 == kRtConcat3) {
-            // x + y + z (Builder::fuse_concats): any operand an object, a function, a symbol or a BigInt, or the helper's 0, leaves at the first addition's state.
+            // x + y + z ... (Builder::fuse_concats): any operand an object, a function, a symbol or a BigInt, or the helper's kTdzBits, leaves at the first
+            // addition's state.
             Label& dl = deopt_label(n.state);
-            for (int32_t o : {n.a, n.b, n.c}) {
+            for (int32_t o : n.ins) {
                 if (g_.n[o].op == K::ConstTagged) {
                     const uint32_t t = static_cast<uint32_t>(g_.n[o].imm >> 48);
                     if (t == 0x7FF5 || t == 0x7FF6 || t == 0x7FF7 || t == 0x7FF9) { a_.jmp(dl); }
@@ -13218,15 +13230,12 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.cmp32_imm(RCX, 4);
                 a_.jcc(CC_E, dl);
             }
-            { const Reg r = use_g(n.a, RAX); a_.mov_store(mem(RSP, area), r); }
-            { const Reg r = use_g(n.b, RAX); a_.mov_store(mem(RSP, area + 8), r); }
-            { const Reg r = use_g(n.c, RAX); a_.mov_store(mem(RSP, area + 16), r); }
+            for (size_t i = 0; i < n.ins.size(); i++) { const Reg r = use_g(n.ins[i], RAX); a_.mov_store(mem(RSP, area + static_cast<int32_t>(8 * i)), r); }
             int32_t bytes;
             save_live(bytes, &cur_ls_);
-            a_.mov_load(abi::A0, mem(RSP, bytes + area));
-            a_.mov_load(abi::A1, mem(RSP, bytes + area + 8));
-            a_.mov_load(abi::A2, mem(RSP, bytes + area + 16));
-            call_c(reinterpret_cast<const void*>(&helper_str_concat3));
+            a_.lea(abi::A0, mem(RSP, bytes + area));
+            a_.mov_imm32(abi::A1, static_cast<uint32_t>(n.ins.size()));
+            call_c(reinterpret_cast<const void*>(&helper_str_concatn));
             restore_live(bytes, &cur_ls_);
             a_.mov_imm64(R11, kTdzBits);
             a_.cmp(RAX, R11);

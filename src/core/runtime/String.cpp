@@ -626,48 +626,55 @@ String* String::concat_number(String* s, double number, bool number_first) {
     return number_first ? make_concat(num, s) : make_concat(s, num);
 }
 
-String* String::make_flat_parts3(const char* a, size_t alen, const char* b, size_t blen, const char* c, size_t clen, bool ascii) {
-    const size_t n = alen + blen + clen;
-    if (n == 0) return nullptr;
-    if (n <= 15) {
+String* String::make_flat_parts_n(String* const* parts, size_t n, size_t total, bool ascii) {
+    if (total == 0) return nullptr;
+    if (total <= 15) {
         char small[16];
-        if (alen) std::memcpy(small, a, alen);
-        if (blen) std::memcpy(small + alen, b, blen);
-        if (clen) std::memcpy(small + alen + blen, c, clen);
+        size_t at = 0;
+        for (size_t i = 0; i < n; i++) { const std::string& d = parts[i]->data_; if (!d.empty()) std::memcpy(small + at, d.data(), d.size()); at += d.size(); }
         void* mem = String::operator new(sizeof(String), PureTag{});
-        String* s = ::new (mem) String(std::string_view(small, n));
+        String* s = ::new (mem) String(std::string_view(small, total));
         if (ascii) s->ascii_ = 1;
         return s;
     }
-    if (sizeof(String) + n + 1 > Heap::kMaxTier1Size) return nullptr;
+    if (sizeof(String) + total + 1 > Heap::kMaxTier1Size) return nullptr;
     // (any text that could hold a surrogate half takes make_concat, which joins pairs across the cuts)
-    if (!ascii && ((alen && std::memchr(a, 0xED, alen)) || (blen && std::memchr(b, 0xED, blen)) || (clen && std::memchr(c, 0xED, clen)))) return nullptr;
+    if (!ascii)
+        for (size_t i = 0; i < n; i++) { const std::string& d = parts[i]->data_; if (!d.empty() && std::memchr(d.data(), 0xED, d.size())) return nullptr; }
     const StrLayout layout = detect_std_string_layout();
     if (layout == StrLayout::None) return nullptr;
-    void* mem = String::operator new(sizeof(String) + n + 1, PureTag{});
+    void* mem = String::operator new(sizeof(String) + total + 1, PureTag{});
     String* s = ::new (mem) String(InlineTag{}, ascii ? 1 : 0);
     char* bytes = reinterpret_cast<char*>(mem) + sizeof(String);
-    if (alen) std::memcpy(bytes, a, alen);
-    if (blen) std::memcpy(bytes + alen, b, blen);
-    if (clen) std::memcpy(bytes + alen + blen, c, clen);
-    bytes[n] = '\0';
-    fill_std_string(layout, static_cast<void*>(&s->data_), bytes, n);
+    size_t at = 0;
+    for (size_t i = 0; i < n; i++) { const std::string& d = parts[i]->data_; if (!d.empty()) std::memcpy(bytes + at, d.data(), d.size()); at += d.size(); }
+    bytes[total] = '\0';
+    fill_std_string(layout, static_cast<void*>(&s->data_), bytes, total);
     return s;
 }
 
-String* String::make_concat3(String* a, String* b, String* c) {
-    if (!a->is_cons_ && !b->is_cons_ && !c->is_cons_ && !a->empty() && !b->empty() && !c->empty() &&
-        a->data_.size() + b->data_.size() + c->data_.size() <= CONS_THRESHOLD) {
-        if (!a->ascii_) (void)a->is_ascii();
-        if (!b->ascii_) (void)b->is_ascii();
-        if (!c->ascii_) (void)c->is_ascii();
-        const bool all_ascii = a->ascii_ == 1 && b->ascii_ == 1 && c->ascii_ == 1;
-        if (String* flat = make_flat_parts3(a->data_.data(), a->data_.size(), b->data_.data(), b->data_.size(), c->data_.data(), c->data_.size(), all_ascii)) {
-            if (!all_ascii && (a->ascii_ == 2 || b->ascii_ == 2 || c->ascii_ == 2)) flat->ascii_ = 2;
-            return flat;
+String* String::make_concat_n(String* const* parts, size_t n) {
+    size_t total = 0;
+    bool flat = true;
+    for (size_t i = 0; i < n && flat; i++) {
+        if (parts[i]->is_cons_ || parts[i]->empty()) flat = false;
+        else total += parts[i]->data_.size();
+    }
+    if (flat && total <= CONS_THRESHOLD) {
+        bool all_ascii = true, some_not = false;
+        for (size_t i = 0; i < n; i++) {
+            if (!parts[i]->ascii_) (void)parts[i]->is_ascii();
+            if (parts[i]->ascii_ != 1) all_ascii = false;
+            if (parts[i]->ascii_ == 2) some_not = true;
+        }
+        if (String* s = make_flat_parts_n(parts, n, total, all_ascii)) {
+            if (!all_ascii && some_not) s->ascii_ = 2;
+            return s;
         }
     }
-    return make_concat(make_concat(a, b), c);
+    String* acc = parts[0];
+    for (size_t i = 1; i < n; i++) acc = make_concat(acc, parts[i]);
+    return acc;
 }
 
 String* String::make_concat(String* a, String* b) {

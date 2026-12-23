@@ -127,8 +127,8 @@ class String {
         if (is_cons_) copy_link(o); else if (o.inline_flat_) new (&data_) std::string(o.data_); else new (&data_) std::string(std::move(o.data_));
     }
     static String* make_flat_parts(const char* a, size_t alen, const char* b, size_t blen, bool ascii = false);
-    // The same for three parts (a + b + c joined at once, with no cell for a + b).
-    static String* make_flat_parts3(const char* a, size_t alen, const char* b, size_t blen, const char* c, size_t clen, bool ascii = false);
+    // The same for n parts (a + b + c ... joined at once, with no cell for a + b).
+    static String* make_flat_parts_n(String* const* parts, size_t n, size_t total, bool ascii);
     static String* builder_append(String* a, String* b);
     void calculate_hash() const noexcept;
     // Charges the bytes this cell holds outside the cell heap to the
@@ -308,8 +308,8 @@ public:
 
     // O(1) when both sides are large; flattens lazily on first read
     static String* make_concat(String* a, String* b);
-    // a + b + c: three small flat strings joined into one flat cell, with no cell made for a + b; otherwise make_concat twice. The caller has checked the length.
-    static String* make_concat3(String* a, String* b, String* c);
+    // a + b + c ...: small flat strings joined into one flat cell, with no cell made for a + b; otherwise make_concat from the left. The caller has checked the length.
+    static String* make_concat_n(String* const* parts, size_t n);
     // `s + number` (number_first: `number + s`): the join, with the number's text made in place (Value::number_to_chars) and no cell of its own when the
     // join is small enough to be flat.
     static String* concat_number(String* s, double number, bool number_first);
