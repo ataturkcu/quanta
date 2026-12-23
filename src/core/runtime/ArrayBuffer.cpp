@@ -53,6 +53,7 @@ ArrayBuffer::BackingStore::~BackingStore() {
 ArrayBuffer::ArrayBuffer(size_t byte_length)
     : Object(ObjectType::ArrayBuffer), is_detached_(false), is_resizable_(false) {
     store_ = make_store(byte_length, byte_length, false);
+    note_fast_data();
 }
 
 ArrayBuffer::ArrayBuffer(size_t byte_length, size_t max_byte_length)
@@ -61,6 +62,7 @@ ArrayBuffer::ArrayBuffer(size_t byte_length, size_t max_byte_length)
         throw std::invalid_argument("byte_length cannot exceed max_byte_length");
     }
     store_ = make_store(byte_length, max_byte_length, true);
+    note_fast_data();
 }
 
 ArrayBuffer::ArrayBuffer(const uint8_t* source, size_t byte_length)
@@ -69,11 +71,13 @@ ArrayBuffer::ArrayBuffer(const uint8_t* source, size_t byte_length)
     if (source && store_->data) {
         quanta_memcpy(store_->data, source, byte_length);
     }
+    note_fast_data();
 }
 
 ArrayBuffer::ArrayBuffer(std::shared_ptr<BackingStore> store)
     : Object(ObjectType::ArrayBuffer), store_(std::move(store)),
       is_detached_(false), is_resizable_(store_ && store_->growable) {
+    note_fast_data();
 }
 
 ArrayBuffer::~ArrayBuffer() {
@@ -227,6 +231,7 @@ void ArrayBuffer::detach() {
     }
     
     is_detached_ = true;
+    fast_data_ = nullptr;
     detach_all_views();
     
     set_property("byteLength", Value(0.0));

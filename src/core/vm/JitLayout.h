@@ -386,6 +386,7 @@ struct JitTypedLayout {
     static size_t buf_detached() { return offsetof(ArrayBuffer, is_detached_); }
     static size_t buf_resizable() { return offsetof(ArrayBuffer, is_resizable_); }
     static size_t store_data() { return offsetof(ArrayBuffer::BackingStore, data); }
+    static size_t buf_fast_data() { return offsetof(ArrayBuffer, fast_data_); }   // uint8_t*: the bytes, or null when the view has to be checked the long way
     static constexpr uint64_t kTypedArrayType = static_cast<uint64_t>(Object::ObjectType::TypedArray);
 };
 

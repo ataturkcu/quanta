@@ -554,6 +554,7 @@ struct Config {
     bool hoist_env_by_name = true;
     bool prim_rt = true;
     bool hoist_cond = true;
+    bool typed_nonneg = true;       // a typed array index read only as one is not sign-checked (the access's own compare does it) (QUANTA_OPT_TYPED_NONNEG)
     bool coalesce_slots = true;     // a phi and its input on the stack share a slot where their real lives do not meet (QUANTA_OPT_COALESCE_SLOTS)
     bool bool_bits = true;          // a bit operation on booleans is an integer operation (QUANTA_OPT_BOOL_BITS)
     bool inline_proto_read = true;  // `F.prototype` of a function with its prototype field set is read inline (QUANTA_OPT_INLINE_PROTO)
@@ -832,6 +833,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_ENV_NAME")) c.hoist_env_by_name = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PRIM_RT")) c.prim_rt = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_COND")) c.hoist_cond = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_TYPED_NONNEG")) c.typed_nonneg = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COALESCE_SLOTS")) c.coalesce_slots = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_BOOL_BITS")) c.bool_bits = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_PROTO")) c.inline_proto_read = std::atoi(e) != 0;
@@ -6508,6 +6510,37 @@ inline void Builder::elide_bounds() {
         }
     }
     if (config().log && elided) std::fprintf(stderr, "[opt] %u element reads need no range check\n", elided);
+    // A typed array's index checked not negative and read only as that index: the access compares it, zero-extended, with the length, which a negative one
+    // fails as well (and leaves the same way), so the sign check goes.
+    if (config().typed_nonneg) {
+        std::vector<uint32_t> other_uses(g_.n.size(), 0);
+        auto note = [&](int32_t u) { if (u >= 0) other_uses[resolve(u)]++; };
+        for (int32_t B : g_.rpo) {
+            for (int32_t id : g_.b[B].nodes) {
+                const Node& nd = g_.n[id];
+                if (nd.dead) continue;
+                const bool typed = nd.op == K::LoadTyped || nd.op == K::StoreTyped;
+                note(nd.a);
+                if (!typed) note(nd.b);
+                note(nd.c);
+                for (int32_t o : nd.ins) note(o);
+            }
+            note(g_.b[B].term.cond);
+        }
+        for (const auto& st : g_.states) for (const auto& vd : st.defs) note(vd.second);
+        uint32_t dropped = 0;
+        for (int32_t B : g_.rpo)
+            for (int32_t id : g_.b[B].nodes) {
+                Node& nd = g_.n[id];
+                if (nd.dead || (nd.op != K::LoadTyped && nd.op != K::StoreTyped) || nd.b < 0) continue;
+                const int32_t ix = resolve(nd.b);
+                if (g_.n[ix].op != K::NonNegI32 || other_uses[ix] != 0) continue;
+                nd.b = resolve(g_.n[ix].a);
+                g_.n[ix].dead = true;       // (its every reader was a typed access, each now reading the index itself)
+                dropped++;
+            }
+        if (config().log && dropped) std::fprintf(stderr, "[opt] %u typed indices need no sign check\n", dropped);
+    }
 }
 
 inline void Builder::compute_ranges() {
@@ -12916,15 +12949,8 @@ inline void Emitter::emit_node(int32_t id) {
         a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitTypedLayout::buffer())));
         a_.test(RDX, RDX);
         a_.jcc(CC_E, dl);
-        a_.cmp8_mem_imm(mem(RDX, static_cast<int32_t>(JitTypedLayout::buf_resizable())), 0);
-        a_.jcc(CC_NE, dl);
-        a_.cmp8_mem_imm(mem(RDX, static_cast<int32_t>(JitTypedLayout::buf_detached())), 0);
-        a_.jcc(CC_NE, dl);
-        a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::buf_store())));
-        a_.test(RDX, RDX);
-        a_.jcc(CC_E, dl);
-        a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::store_data())));
-        a_.test(RDX, RDX);
+        // (The buffer's own summary of the three: not resizable, not detached, with its bytes.)
+        a_.cmp_mem_imm(mem(RDX, static_cast<int32_t>(JitTypedLayout::buf_fast_data())), 0);
         a_.jcc(CC_E, dl);
         return;
     }
@@ -12933,8 +12959,7 @@ inline void Emitter::emit_node(int32_t id) {
         const Reg d = def_g(id, RDX);
         // (CheckTyped vouched for every pointer on the way.)
         a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitTypedLayout::buffer())));
-        a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::buf_store())));
-        a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::store_data())));
+        a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::buf_fast_data())));
         a_.mov_load(R11, mem(o, static_cast<int32_t>(JitTypedLayout::byte_offset())));
         a_.add(RDX, R11);
         if (d != RDX) a_.mov(d, RDX);
@@ -12959,8 +12984,7 @@ inline void Emitter::emit_node(int32_t id) {
         else {
             if (!int_val) x = use_x(n.c, XMM0);             // (first: a constant goes through RDX)
             a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitTypedLayout::buffer())));
-            a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::buf_store())));
-            a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::store_data())));
+            a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::buf_fast_data())));
             a_.mov_load(R11, mem(o, static_cast<int32_t>(JitTypedLayout::byte_offset())));
             a_.add(RDX, R11);
             if (int_val) xi = use_g(n.c, RAX);              // (after: o may be in RAX)

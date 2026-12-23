@@ -60,6 +60,10 @@ private:
     bool is_detached_;
     bool is_immutable_ = false;
     bool is_resizable_;
+    // The storage's bytes while the buffer is neither resizable nor detached and has them, null otherwise: what the optimizing tier checks a view's buffer
+    // by, in one load, and reads it through (kept by the constructors and detach, the only places the three can change).
+    uint8_t* fast_data_ = nullptr;
+    void note_fast_data() { fast_data_ = (!is_resizable_ && !is_detached_ && store_) ? store_->data : nullptr; }
 
     std::vector<TypedArrayBase*> attached_views_;
 
