@@ -550,7 +550,8 @@ struct Config {
     bool share_phi_slots = true;
     bool spill_cache_fallthrough = true;
     bool hoist_env_by_name = true;
-    bool prim_rt = true;            // a generic binary operation that met only primitives checks its operands and runs no script (QUANTA_OPT_PRIM_RT)  // a loop's environment read of a name none of its stores writes leaves the loop (QUANTA_OPT_HOIST_ENV_NAME)   // a value just stored to its slot is taken from its register across a block start only the fall-through reaches (QUANTA_OPT_SPILL_FALL)     // a spilled value and a phi it feeds share a stack slot where their lives do not meet (QUANTA_OPT_SHARE_PHI_SLOTS)       // the same for and, or, xor, the shifts and not (QUANTA_OPT_COALESCE_BITS)        // an integer add or subtract takes its first operand's register where that operand's life ends (QUANTA_OPT_COALESCE_ADD)      // a constant receiver with descriptors, none for the name: its own slot read under the descriptor epoch      // a runtime read of an object with descriptors, none for the name, answered from the site's entries          // QUANTA_OPT_PARSEINT_NUM=0: parseInt(x) of a number is the native's call, not computed in the unit
+    bool prim_rt = true;
+    bool hoist_cond = true;         // a typed-array view a closure holds is hoisted out of a block not every turn runs too (QUANTA_OPT_HOIST_COND)            // a generic binary operation that met only primitives checks its operands and runs no script (QUANTA_OPT_PRIM_RT)  // a loop's environment read of a name none of its stores writes leaves the loop (QUANTA_OPT_HOIST_ENV_NAME)   // a value just stored to its slot is taken from its register across a block start only the fall-through reaches (QUANTA_OPT_SPILL_FALL)     // a spilled value and a phi it feeds share a stack slot where their lives do not meet (QUANTA_OPT_SHARE_PHI_SLOTS)       // the same for and, or, xor, the shifts and not (QUANTA_OPT_COALESCE_BITS)        // an integer add or subtract takes its first operand's register where that operand's life ends (QUANTA_OPT_COALESCE_ADD)      // a constant receiver with descriptors, none for the name: its own slot read under the descriptor epoch      // a runtime read of an object with descriptors, none for the name, answered from the site's entries          // QUANTA_OPT_PARSEINT_NUM=0: parseInt(x) of a number is the native's call, not computed in the unit
     bool soft_keyed_seen = true;       // QUANTA_OPT_SOFT_KEYED_SEEN=0: a cautious unit reads every element through the generic keyed read, even where the site has only read dense arrays
     bool keyed_own_desc = true;        // QUANTA_OPT_KEYED_OWN_DESC=0: F[k] of an own property in F's descriptor map stays the generic keyed read
     bool wrap_add = true;              // QUANTA_OPT_WRAP_ADD=0: ToInt32 of a sum of two int32 values stays a double sum and a conversion
@@ -823,6 +824,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_SPILL_FALL")) c.spill_cache_fallthrough = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_ENV_NAME")) c.hoist_env_by_name = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PRIM_RT")) c.prim_rt = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_HOIST_COND")) c.hoist_cond = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_LOOSE_BOOL_EQ")) c.loose_bool_eq = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_GLOBAL_STORE")) c.proto_global_store = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_SETTER")) c.proto_setter_call = std::atoi(e) != 0;
@@ -5992,7 +5994,11 @@ inline void Builder::hoist_invariants() {
         // Candidates, in the order the blocks come, so that what one takes from another has been moved already.
         std::vector<int32_t> order(g_.rpo.begin(), g_.rpo.end());
         for (int32_t b : order) {
-            if (!L.body.count(b) || (b != H && !always_run(b))) continue;
+            // A block that not every turn runs (after a branch that can leave the loop) gives up only what reads a view a closure holds -- the variable, its scope's
+            // checks, the checks that it is a typed array and its data: reading them early changes nothing, and a check that would not have held there leaves
+            // before the loop, which the next build learns (Avoid::nohoist).
+            const bool cond = b != H && !always_run(b);
+            if (!L.body.count(b) || (cond && !config().hoist_cond)) continue;
             const std::vector<int32_t> nodes = g_.b[b].nodes;
             for (int32_t id : nodes) {
                 const Node nd = g_.n[id];             // (a copy: the clones below grow the node list)
@@ -6081,6 +6087,12 @@ inline void Builder::hoist_invariants() {
                     }
                 }
                 if (nd.op == K::CheckShape && nd.imm2 == 1 && named_store) movable = false;   // (the global object's shape: a loop that can add a global keeps it)
+                if (cond) {
+                    switch (nd.op) {
+                    case K::LoadEnv: case K::CheckEnvLayout: case K::EnvHop: case K::RootEnv: case K::CheckObj: case K::CheckTyped: case K::TypedData: break;
+                    default: movable = false; break;
+                    }
+                }
                 if (!movable) continue;
                 guard = guard || nd.state >= 0;       // (a load of an environment variable leaves when there is no such slot)
                 if (guard && nd.state < 0) continue;
