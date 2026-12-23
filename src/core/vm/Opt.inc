@@ -554,6 +554,8 @@ struct Config {
     bool hoist_env_by_name = true;
     bool prim_rt = true;
     bool hoist_cond = true;
+    bool lazy_mul_zero = true;
+    bool elem_nonneg = true;        // the same for an array element read's index (QUANTA_OPT_ELEM_NONNEG)      // an integer product asks its factors' signs (for -0) only when it is zero, on the cold side (QUANTA_OPT_LAZY_MUL_ZERO)
     bool typed_nonneg = true;       // a typed array index read only as one is not sign-checked (the access's own compare does it) (QUANTA_OPT_TYPED_NONNEG)
     bool coalesce_slots = true;     // a phi and its input on the stack share a slot where their real lives do not meet (QUANTA_OPT_COALESCE_SLOTS)
     bool bool_bits = true;          // a bit operation on booleans is an integer operation (QUANTA_OPT_BOOL_BITS)
@@ -833,6 +835,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_ENV_NAME")) c.hoist_env_by_name = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PRIM_RT")) c.prim_rt = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_COND")) c.hoist_cond = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_LAZY_MUL_ZERO")) c.lazy_mul_zero = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_ELEM_NONNEG")) c.elem_nonneg = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TYPED_NONNEG")) c.typed_nonneg = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COALESCE_SLOTS")) c.coalesce_slots = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_BOOL_BITS")) c.bool_bits = std::atoi(e) != 0;
@@ -6446,6 +6450,7 @@ inline void Builder::elide_bounds() {
         }
     };
     uint32_t elided = 0;
+    std::vector<int32_t> relied;
     for (int32_t B : g_.rpo) {
         const Block& BB = g_.b[B];
         if (BB.preds.size() != 1) continue;
@@ -6496,14 +6501,20 @@ inline void Builder::elide_bounds() {
         }
         if (!ok || !after) continue;
         bool nonneg = g_.n[idx].rep == Rep::I32 && g_.n[idx].rlo >= 0;
+        int32_t sign_check = -1;
         for (int32_t id : BB.nodes) {
             Node& nd = g_.n[id];
             if (nd.dead) continue;
-            if (nd.op == K::NonNegI32 && resolve(nd.a) == idx) { nonneg = true; continue; }
+            if (nd.op == K::NonNegI32 && resolve(nd.a) == idx) { nonneg = true; sign_check = id; continue; }
             if (nd.op == K::LoadElem && resolve(nd.a) == arr) {
                 const int32_t bi = resolve(nd.b);
                 const bool same = bi == idx || (g_.n[bi].op == K::NonNegI32 && resolve(g_.n[bi].a) == idx && (nonneg = true));
-                if (same && nonneg) { nd.imm2 = kInBounds; elided++; }
+                if (same && nonneg) {
+                    nd.imm2 = kInBounds;
+                    elided++;
+                    // (the read relies on that check having been made: it stays, below)
+                    if (bi == idx && sign_check >= 0) relied.push_back(sign_check);
+                }
                 break;
             }
             if (!pure(nd)) break;
@@ -6519,7 +6530,7 @@ inline void Builder::elide_bounds() {
             for (int32_t id : g_.b[B].nodes) {
                 const Node& nd = g_.n[id];
                 if (nd.dead) continue;
-                const bool typed = nd.op == K::LoadTyped || nd.op == K::StoreTyped;
+                const bool typed = nd.op == K::LoadTyped || nd.op == K::StoreTyped || (nd.op == K::LoadElem && nd.imm2 != kInBounds && config().elem_nonneg);
                 note(nd.a);
                 if (!typed) note(nd.b);
                 note(nd.c);
@@ -6528,11 +6539,14 @@ inline void Builder::elide_bounds() {
             note(g_.b[B].term.cond);
         }
         for (const auto& st : g_.states) for (const auto& vd : st.defs) note(vd.second);
+        for (int32_t r : relied) other_uses[resolve(r)]++;
         uint32_t dropped = 0;
         for (int32_t B : g_.rpo)
             for (int32_t id : g_.b[B].nodes) {
                 Node& nd = g_.n[id];
-                if (nd.dead || (nd.op != K::LoadTyped && nd.op != K::StoreTyped) || nd.b < 0) continue;
+                // (and an array's element read, whose range check is the same unsigned compare -- unless elide_bounds took that check away)
+                const bool elem = nd.op == K::LoadElem && nd.imm2 != kInBounds && config().elem_nonneg;
+                if (nd.dead || (nd.op != K::LoadTyped && nd.op != K::StoreTyped && !elem) || nd.b < 0) continue;
                 const int32_t ix = resolve(nd.b);
                 if (g_.n[ix].op != K::NonNegI32 || other_uses[ix] != 0) continue;
                 nd.b = resolve(g_.n[ix].a);
@@ -12140,12 +12154,14 @@ inline void Emitter::emit_node(int32_t id) {
         const Reg b = use_g(n.b, RCX);
         // A product of zero is a negative zero when either factor is negative: the sign of the two together, taken before the product overwrites a.
         const bool zero_ok = both_non_negative(n);       // (two factors that cannot be negative make no negative zero)
-        if (!zero_ok) {
+        Reg d = def_g(id, RAX);
+        if (d == b && d != a) d = RAX;
+        // Where the product goes into a register of its own, the factors are still there after it: their signs are asked only when it is zero, on the cold side.
+        const bool lazy_zero = !zero_ok && config().lazy_mul_zero && d != a && d != b && a != RDX && b != RDX;
+        if (!zero_ok && !lazy_zero) {
             a_.mov32(RDX, a);
             a_.or32(RDX, b);
         }
-        Reg d = def_g(id, RAX);
-        if (d == b && d != a) d = RAX;
         if (d != a) a_.mov32(d, a);
         Label& dl = deopt_label(n.state);
 #ifdef QUANTA_JIT_ARCH_A64
@@ -12155,7 +12171,21 @@ inline void Emitter::emit_node(int32_t id) {
         a_.imul32(d, b);
         if (!no_overflow(n)) a_.jcc(CC_O, dl);
 #endif
-        if (!zero_ok) {
+        if (lazy_zero) {
+            Label& zero = new_label();
+            Label& back = new_label();
+            a_.test32(d, d);
+            a_.jcc(CC_E, zero);
+            a_.bind(back);
+            cold_.push_back([this, a, b, &zero, &back, &dl]() {
+                a_.bind(zero);
+                a_.mov32(RDX, a);
+                a_.or32(RDX, b);
+                a_.test32(RDX, RDX);
+                a_.jcc(CC_S, dl);
+                a_.jmp(back);
+            });
+        } else if (!zero_ok) {
             Label& nonzero = new_label();
             a_.test32(d, d);
             a_.jcc(CC_NE, nonzero);
