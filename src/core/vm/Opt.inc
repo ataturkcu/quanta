@@ -557,6 +557,7 @@ struct Config {
     bool prim_rt = true;
     bool hoist_cond = true;
     bool lazy_mul_zero = true;
+    bool thunk_apply = true;         // a native thunk inlines a callee that passes its arguments on (`f.apply(this, arguments)`) (QUANTA_OPT_THUNK_APPLY)
     bool fuse_concat = true;         // `x + y + z` of primitives joined at once, with no string made for x + y (QUANTA_OPT_FUSE_CONCAT)
     bool inline_typed_length = true; // `ta.length` of a typed array the site has answered for is read inline (QUANTA_OPT_INLINE_TYPED_LENGTH)
     bool elem_nonneg = true;        // the same for an array element read's index (QUANTA_OPT_ELEM_NONNEG)      // an integer product asks its factors' signs (for -0) only when it is zero, on the cold side (QUANTA_OPT_LAZY_MUL_ZERO)
@@ -842,6 +843,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_LAZY_MUL_ZERO")) c.lazy_mul_zero = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPED_LENGTH")) c.inline_typed_length = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_FUSE_CONCAT")) c.fuse_concat = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_THUNK_APPLY")) c.thunk_apply = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ELEM_NONNEG")) c.elem_nonneg = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TYPED_NONNEG")) c.typed_nonneg = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COALESCE_SLOTS")) c.coalesce_slots = std::atoi(e) != 0;
@@ -4765,7 +4767,7 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
         }
         argat_body = argat;
         if (marker || arglen || argat) {
-            const bool can_keep = call_argc <= 8 && (!is_ctor || generic) && (!marker || (config().inline_apply && !g_.native_thunk));
+            const bool can_keep = call_argc <= 8 && (!is_ctor || generic) && (!marker || (config().inline_apply && (!g_.native_thunk || config().thunk_apply)));
             if (!can_keep) return -1;
             keep_args = true;
         }
