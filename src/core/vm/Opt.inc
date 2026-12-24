@@ -8899,20 +8899,7 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_typeof(VM::Frame* f, uint64_t v, uint64
         return r;
     });
 }
-[[gnu::noinline]] inline uint64_t helper_rt_getnamed_body(VM::Frame* f, uint64_t recv, uint64_t desc) noexcept;
-// A read at a site past its own entries (megamorphic, or past its prototype entries) is answered from the shared cache before anything else, in a front with
-// nothing to save; everything else is the body's. QUANTA_OPT_MEGA_FRONT=0 leaves it all to the body.
 inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, uint64_t, uint64_t desc) noexcept {
-    if ((recv >> 48) == 0x7FF7 && config().mega_front) {
-        const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
-        if (const FeedbackBody* fb = d->slot->peek(); fb && (fb->mega || fb->proto_mega)) {
-            uint64_t out;
-            if (VM::mega_probe_quick(std::bit_cast<Value>(recv).as_object(), d->name, out)) return out;
-        }
-    }
-    return helper_rt_getnamed_body(f, recv, desc);
-}
-[[gnu::noinline]] inline uint64_t helper_rt_getnamed_body(VM::Frame* f, uint64_t recv, uint64_t desc) noexcept {
     const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
     // What the interpreter's read handler answers from the site's cache before it asks the general path.
     const Value rv = std::bit_cast<Value>(recv);
@@ -8991,6 +8978,28 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, u
     // A site the optimized code reaches before the interpreter ever did still learns here. The owner is the running frame's own, or an inlined callee's, which the unit keeps
     // alive (jit_trace marks it, and with it the executable whose feedback this site is in), so what the site learns is traced.
     return helper_rt_getnamed_slow(f, recv, desc);
+}
+// The named read of a site that was past its own entries when the unit was built (megamorphic, or past its prototype entries): the site's own entries, then
+// the shared cache (inlined, mega_probe_quick), then helper_rt_getnamed. The emitter picks it for such a site, so the other reads pay nothing for it.
+// QUANTA_OPT_MEGA_FRONT=0 leaves every read to helper_rt_getnamed.
+inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed_mega(VM::Frame* f, uint64_t recv, uint64_t unused, uint64_t desc) noexcept {
+    if ((recv >> 48) == 0x7FF7) {
+        const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+        if (const FeedbackBody* fb = d->slot->peek()) {
+            Object* obj = std::bit_cast<Value>(recv).as_object();
+            // (The site's own entries first: a megamorphic site's receivers are mostly the shapes it holds, which the shared cache learns only on a miss.)
+            if (!obj->has_any_descriptor_override()) {
+                const uint64_t word = obj->raw_shape_word();
+                for (uint8_t k = 0; k < fb->count; k++) {
+                    const FeedbackSlot::Entry& e = fb->entries[k];
+                    if (e.word == word && !e.is_accessor) return std::bit_cast<uint64_t>(*obj->shape_slot_for_cached_index(e.slot_index));
+                }
+            }
+            uint64_t out;
+            if (VM::mega_probe_quick(obj, d->name, out)) return out;
+        }
+    }
+    return helper_rt_getnamed(f, recv, unused, desc);
 }
 [[gnu::noinline]] inline uint64_t helper_rt_setnamed_slow(VM::Frame* f, uint64_t recv, uint64_t val, uint64_t desc) noexcept {
     const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
@@ -14191,7 +14200,13 @@ inline void Emitter::emit_node(int32_t id) {
         if (n.a >= 0) a_.mov_load(abi::A1, mem(RSP, bytes + area));
         if (n.b >= 0) a_.mov_load(abi::A2, mem(RSP, bytes + area + 8));
         a_.mov_imm64(abi::A3, n.imm);
-        call_c(kRtHelpers[n.aux]);
+        {
+            const void* helper = kRtHelpers[n.aux];
+            if (n.aux == kRtGetNamed && config().mega_front)
+                if (const FeedbackBody* fb = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(n.imm)->slot->peek(); fb && (fb->mega || fb->proto_mega))
+                    helper = reinterpret_cast<const void*>(&helper_rt_getnamed_mega);
+            call_c(helper);
+        }
         if (n.rep == Rep::Bool) {
             // (A result the operator always gives as a boolean, wanted as one: true and false become 1 and 0; the two values that say it threw stay as they are, for the exits below.)
             Label& not_true = new_label();
