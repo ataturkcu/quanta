@@ -8974,6 +8974,19 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_typeof(VM::Frame* f, uint64_t v, uint64
         return r;
     });
 }
+// Whether obj's descriptor map has no entry for the site's name, remembered for the last object the site asked about: the map's version moves with
+// every key added to it, and the sweep generation keeps a freed and reused cell from passing for it. (A map of dozens of keys -- a page's window
+// object -- answered every miss with a hash of the name.)
+inline bool desc_miss(const JitCode::OptUnit::RtDesc* d, const Object* obj) noexcept {
+    auto* wd = const_cast<JitCode::OptUnit::RtDesc*>(d);
+    const uint64_t ver = obj->descriptor_map_version(), gen = Collector::sweep_generation();
+    if (wd->dm_obj == obj && wd->dm_epoch == ver && wd->dm_gen == gen) return true;
+    if (obj->find_descriptor_override(*d->name)) return false;
+    wd->dm_obj = obj;
+    wd->dm_epoch = ver;
+    wd->dm_gen = gen;
+    return true;
+}
 inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, uint64_t, uint64_t desc) noexcept {
     const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
     // What the interpreter's read handler answers from the site's cache before it asks the general path.
@@ -9018,7 +9031,7 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, u
             }
             const uint64_t word = obj->raw_shape_word();
             // (An object with descriptors of its own, none of them for this name, reads it as one without: the map's summary answers a miss from the name's ends.)
-            if (!obj->has_any_descriptor_override() || (config().desc_miss_read && !obj->find_descriptor_override(*d->name))) {
+            if (!obj->has_any_descriptor_override() || (config().desc_miss_read && desc_miss(d, obj))) {
                 for (uint8_t k = 0; k < fb->count; k++) {
                     const FeedbackSlot::Entry& e = fb->entries[k];
                     if (e.word == word && !e.is_accessor) return std::bit_cast<uint64_t>(*obj->shape_slot_for_cached_index(e.slot_index));

@@ -1071,6 +1071,8 @@ public:
     // get_property_descriptor() back to back re-scans the same map for the
     // same key with no mutation in between.
     PropertyDescriptor* find_descriptor_override(const std::string& key) const;
+    // The version of this object's descriptor map (0: it has none), which moves whenever a key is added to it.
+    uint64_t descriptor_map_version() const;
     // A new plain data property on a dictionary-mode ordinary object that nothing on its (ordinary) prototype chain names: added
     // the way an assignment would add it, with one lookup per object. False, with nothing done, for anything else.
     bool try_add_dictionary_data(const std::string& key, const Value& value);
@@ -1458,6 +1460,7 @@ public:
         for (uint8_t i = 0; i < from.inline_count_; i++) inline_[i] = from.inline_[i];
         inline_count_ = from.inline_count_;
         for (int i = 0; i < 2; i++) key_bits_[i] = from.key_bits_[i];
+        version_ = ++s_version_tick;
     }
     PropertyDescriptor& inline_at(size_t i) { return inline_[i].desc; }
     // Two bits of 128 from the length and three of the bytes (the ends and the middle): a map of a prototype or a global, with dozens of keys, had all
@@ -1516,6 +1519,7 @@ public:
     PropertyDescriptor& operator[](const std::string& key) {
         if (PropertyDescriptor* existing = find(key)) return *existing;
         note_key(key);
+        version_ = ++s_version_tick;
         if (!overflow_ && inline_count_ < kInlineCapacity) {
             inline_[inline_count_].key = AtomTable::intern(key);
             return inline_[inline_count_++].desc;
@@ -1581,7 +1585,10 @@ public:
     void clear() {
         inline_count_ = 0;
         overflow_.reset();
+        version_ = ++s_version_tick;
     }
+    // Moves (to a value no map of the thread has had) whenever a key is added: what a site learned about the keys this map lacks holds while it stands.
+    uint32_t version() const { return version_; }
 
     // Plain accessors for Object::trace's GC-hot loop -- a direct span +
     // overflow-map walk, no lambda/callback indirection in that path.
@@ -1607,6 +1614,8 @@ private:
     };
     std::array<Entry, kInlineCapacity> inline_;
     uint8_t inline_count_ = 0;
+    uint32_t version_ = ++s_version_tick;      // (in the padding after the count)
+    static inline thread_local uint32_t s_version_tick = 0;
     std::unique_ptr<OverflowMap> overflow_;
     uint64_t key_bits_[2] = {};
 };
@@ -1721,6 +1730,11 @@ inline bool Object::holds_few() const {
 inline HybridDescriptorMap* Object::descriptors() const {
     RareExtras* e = peek_extras();
     return e ? e->descriptors.get() : nullptr;
+}
+
+inline uint64_t Object::descriptor_map_version() const {
+    const HybridDescriptorMap* d = descriptors();
+    return d ? (static_cast<uint64_t>(d->version()) << 1) | 1 : 0;
 }
 
 inline PropertyDescriptor* Object::find_descriptor_override(const std::string& key) const {
