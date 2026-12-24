@@ -166,6 +166,8 @@ struct Node {
 // K::AddI / K::SubI with this imm: the 32-bit result that wraps, with no overflow check (its only reader wanted ToInt32 of the exact sum). (imm is in the value
 // numbering's key: it is never merged with a checked one.)
 constexpr uint64_t kWrapI32 = 0x57524150u;
+// K::MulI with this imm2: what reads the product cannot tell a negative zero from zero (Builder::truncate_arith), so the product has no sign test.
+constexpr uint64_t kNoNegZero = 0x4E4F4E5Au;
 // K::LoadElem with this imm2: its index is known to be within the array's elements (Builder::elide_bounds), and it reads with no range check.
 constexpr uint64_t kInBounds = 0x494E424Fu;
 
@@ -531,6 +533,7 @@ struct Config {
     bool inline_charcode = true;       // QUANTA_OPT_CHARCODE=0: s.charCodeAt(i) always calls the helper
     bool proto_mega_probe = true;      // QUANTA_OPT_PROTO_MEGA_PROBE=0: a read at a site past its prototype entries does not ask the shared cache
     bool mega_front = true;            // QUANTA_OPT_MEGA_FRONT=0: a megamorphic read's shared-cache probe is not tried first, in a front of its own
+    bool truncate_arith = true;        // QUANTA_OPT_TRUNC=0: an int32 sum whose only readers take ToInt32 of it keeps its overflow test, a product read the same way its sign test
     bool wrap_trees = true;            // QUANTA_OPT_WRAP_TREES=0: ToInt32 of a sum of sums of int32 values stays in doubles
     bool rt_own_inline = true;         // QUANTA_OPT_RT_OWN_INLINE=0: a named read left to the runtime reads no own slot in line
     bool mega_scan = true;             // QUANTA_OPT_MEGA_SCAN: the shared call scan asks the mega table itself
@@ -847,6 +850,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_MEGA_PROBE")) c.proto_mega_probe = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_FRONT")) c.mega_front = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_WRAP_TREES")) c.wrap_trees = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_TRUNC")) c.truncate_arith = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_OWN_INLINE")) c.rt_own_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_CALLS")) c.mega_calls = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_SCAN")) c.mega_scan = std::atoi(e) != 0;
@@ -1442,6 +1446,7 @@ private:
     }
     void narrow_integers();
     void compute_ranges();
+    void truncate_arith();
     void elide_bounds();
     void fuse_concats();
     void hoist_invariants();
@@ -5703,6 +5708,7 @@ inline void Builder::finalize() {
     if (late_slots_ && config().share_bfly) { split_butterflies(); cse(); }
     narrow_integers();
     hoist_invariants();
+    truncate_arith();
     compute_ranges();
     eliminate_dead();
     if (config().fuse_concat && config().prim_rt) fuse_concats();
@@ -6881,6 +6887,111 @@ inline void Builder::fuse_concats() {
         }
     }
     if (config().log && fused) std::fprintf(stderr, "[opt] %u additions made one with the one before\n", fused);
+}
+
+// What the readers of an int32 sum or product cannot see. A sum (AddI, SubI) whose every reader takes ToInt32 of it (a bitwise operation, a shift, a store to an
+// integer element of a typed array, another such sum) needs no overflow test: the exact sum of int32 values is a double well inside 2^53, and its ToInt32 is the
+// 32-bit sum that wraps -- `(a + b) | 0` and `x = a + b; x & 0xFFFF` alike, whatever the sum would have been. It becomes kWrapI32. A product (MulI) keeps its
+// overflow test (an exact product can be past 2^53, where ToInt32 of the double is not the wrapped product), but a negative zero matters to no reader that takes ToInt32
+// of it or adds it to a value that is never a negative zero: it gets no sign test (kNoNegZero). A value that a frame state, a phi or a terminator names keeps its
+// tests (a deoptimization would write the wrapped value back as the number).
+inline void Builder::truncate_arith() {
+    if (!config().truncate_arith) return;
+    const size_t N = g_.n.size();
+    struct Use { int32_t user; uint8_t slot; };
+    std::vector<std::vector<Use>> uses(N);
+    std::vector<uint8_t> named(N, 0);
+    bool any = false;
+    for (int32_t blk : g_.rpo) {
+        for (int32_t id : g_.b[blk].nodes) {
+            const Node& nd = g_.n[id];
+            if (nd.dead) continue;
+            const int32_t ops[3] = {resolve(nd.a), resolve(nd.b), resolve(nd.c)};
+            for (uint8_t k = 0; k < 3; k++) if (ops[k] >= 0) uses[ops[k]].push_back({id, k});
+            for (int32_t in : nd.ins) { const int32_t r = resolve(in); if (r >= 0) named[r] = 1; }
+            if (nd.state >= 0 && static_cast<size_t>(nd.state) < g_.states.size())
+                for (const auto& d : g_.states[nd.state].defs) { const int32_t r = resolve(d.second); if (r >= 0) named[r] = 1; }
+            if ((nd.op == K::AddI || nd.op == K::SubI || nd.op == K::MulI) && nd.rep == Rep::I32) any = true;
+        }
+        const int32_t tc = resolve(g_.b[blk].term.cond);
+        if (tc >= 0) named[tc] = 1;
+    }
+    if (!any) return;
+    auto bitwise = [](K op) { return op == K::AndI || op == K::OrI || op == K::XorI || op == K::ShlI || op == K::SarI || op == K::ShrI; };
+    auto int_store = [&](const Node& u, uint8_t slot) { return u.op == K::StoreTyped && u.imm == 1 && slot == 2; };
+    // Sums: start from all of them, take away any with a reader that wants the exact value, until nothing changes.
+    std::vector<uint8_t> wrap(N, 0);
+    for (size_t id = 0; id < N; id++) {
+        const Node& nd = g_.n[id];
+        if (!nd.dead && (nd.op == K::AddI || nd.op == K::SubI) && nd.rep == Rep::I32 && !named[id] && !uses[id].empty()) wrap[id] = 1;
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t id = 0; id < N; id++) {
+            if (!wrap[id]) continue;
+            for (const Use& u : uses[id]) {
+                const Node& un = g_.n[u.user];
+                if (bitwise(un.op) || int_store(un, u.slot) || ((un.op == K::AddI || un.op == K::SubI) && wrap[u.user])) continue;
+                wrap[id] = 0; changed = true; break;
+            }
+        }
+    }
+    // Whether a value can be a negative zero at all: only a product makes one in int32 form (a check of a double refuses it), and a sum only from such operands.
+    std::vector<int8_t> nz_memo(N, -1);
+    std::function<bool(int32_t, int)> never_nz = [&](int32_t x, int depth) -> bool {
+        x = resolve(x);
+        if (x < 0) return false;
+        if (nz_memo[x] >= 0) return nz_memo[x] == 0;
+        const Node& nd = g_.n[x];
+        bool r;
+        switch (nd.op) {
+        case K::ConstI32: case K::AndI: case K::OrI: case K::XorI: case K::ShlI: case K::SarI: case K::ShrI: case K::NotI: case K::CheckI32: case K::NonNegI32:
+        case K::ToI32: case K::ArrayLen: case K::StrLen: case K::CmpI:
+            r = true; break;
+        case K::AddI: r = depth < 8 && (never_nz(nd.a, depth + 1) || never_nz(nd.b, depth + 1)); break;
+        case K::SubI: r = depth < 8 && never_nz(nd.a, depth + 1); break;
+        default: r = false; break;
+        }
+        nz_memo[x] = r ? 0 : 1;
+        return r;
+    };
+    // Sums whose negative zero no reader sees (for the products that feed them): the same shrinking, with sums that wrap counted as blind.
+    std::vector<uint8_t> blind(N, 0);
+    for (size_t id = 0; id < N; id++) {
+        const Node& nd = g_.n[id];
+        if (!nd.dead && (nd.op == K::AddI || nd.op == K::SubI) && nd.rep == Rep::I32 && !named[id]) blind[id] = 1;
+    }
+    auto blind_use = [&](int32_t v, const Use& u) {
+        const Node& un = g_.n[u.user];
+        if (bitwise(un.op) || int_store(un, u.slot)) return true;
+        if (un.op == K::AddI || un.op == K::SubI) {
+            if (wrap[u.user] || blind[u.user]) return true;
+            // (x + v and x - v with an x that is never a negative zero: the same number whichever zero v is)
+            const int32_t other = resolve(u.slot == 0 ? un.b : un.a);
+            if (un.op == K::AddI && other != v && never_nz(other, 0)) return true;
+            if (un.op == K::SubI && u.slot == 1 && never_nz(un.a, 0)) return true;
+        }
+        return false;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t id = 0; id < N; id++) {
+            if (!blind[id]) continue;
+            for (const Use& u : uses[id]) if (!blind_use(static_cast<int32_t>(id), u)) { blind[id] = 0; changed = true; break; }
+        }
+    }
+    uint32_t wrapped = 0, nozero = 0;
+    for (size_t id = 0; id < N; id++) {
+        Node& nd = g_.n[id];
+        if (nd.dead) continue;
+        if (wrap[id] && nd.imm != kWrapI32) { nd.imm = kWrapI32; nd.state = -1; wrapped++; }
+        else if (nd.op == K::MulI && nd.rep == Rep::I32 && !named[id] && !uses[id].empty()) {
+            bool ok = true;
+            for (const Use& u : uses[id]) if (!blind_use(static_cast<int32_t>(id), u)) { ok = false; break; }
+            if (ok) { nd.imm2 = kNoNegZero; nozero++; }
+        }
+    }
+    if (config().log && (wrapped || nozero)) std::fprintf(stderr, "[opt] %u int32 sums wrap, %u products need no sign test (their readers take ToInt32)\n", wrapped, nozero);
 }
 
 inline void Builder::compute_ranges() {
@@ -12754,7 +12865,7 @@ inline void Emitter::emit_node(int32_t id) {
         const Reg a = use_g(n.a, RAX);
         const Reg b = use_g(n.b, RCX);
         // A product of zero is a negative zero when either factor is negative: the sign of the two together, taken before the product overwrites a.
-        const bool zero_ok = both_non_negative(n);       // (two factors that cannot be negative make no negative zero)
+        const bool zero_ok = both_non_negative(n) || n.imm2 == kNoNegZero;       // (two factors that cannot be negative make no negative zero; nor matters one nobody reads)
         Reg d = def_g(id, RAX);
         if (d == b && d != a) d = RAX;
         // Where the product goes into a register of its own, the factors are still there after it: their signs are asked only when it is zero, on the cold side.
