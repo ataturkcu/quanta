@@ -379,6 +379,7 @@ private:
     }
     std::vector<HeapBlock*> partial_blocks_[kNumCellKinds][kLanes];
     void* allocate_in_lane(size_t size, CellKind kind, HeapSegment segment, bool pure);
+    void* allocate_in_lane_slow(size_t size, CellKind kind, HeapSegment segment, bool pure);
     LargeCell* large_cells_ = nullptr;
     size_t block_count_ = 0;
     // The bytes of live cells in the blocks, as of the last time they were counted (rebuild_allocation_candidates counts them all; a minor moves it by the

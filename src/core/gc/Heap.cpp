@@ -343,25 +343,35 @@ namespace {
 inline size_t charged_bytes(CellKind kind, size_t bytes) { return kind == CellKind::Environment ? (bytes + 3) / 4 : bytes; }
 }
 
-void* Heap::allocate_in_lane(size_t size, CellKind kind, HeapSegment segment, bool pure) {
+// Everything but a bump in the open buffer: a large cell, the next run of the buffer's block, a new buffer. Out of line, so that the bump saves no registers.
+[[gnu::noinline]] void* Heap::allocate_in_lane_slow(size_t size, CellKind kind, HeapSegment segment, bool pure) {
     if (size == 0) size = 1;
     size_t cls = size_class_index(size);
     if (cls == kNumSizeClasses) {
         account_bytes(size);
         return allocate_large(size, kind);
     }
-    size_t k = static_cast<size_t>(kind);
     const size_t lane = cls + (pure ? kNumSizeClasses : 0);
-    Lab& l = labs_[k][lane];
-    const uintptr_t top = reinterpret_cast<uintptr_t>(l.top);
-    if (top + kSizeClasses[cls] <= reinterpret_cast<uintptr_t>(l.limit)) {
-        l.top = reinterpret_cast<char*>(top + kSizeClasses[cls]);
-        // The cells after this one are the next ones handed out: their lines are asked for now, so the stores that fill them do not wait on memory.
-        __builtin_prefetch(reinterpret_cast<char*>(top) + 256, 1, 3);
-        return reinterpret_cast<void*>(top);
-    }
+    Lab& l = labs_[static_cast<size_t>(kind)][lane];
     if (void* p = lab_step(l, kind, cls)) return p;
     return refill_lab(kind, segment, cls, lane, pure);
+}
+
+void* Heap::allocate_in_lane(size_t size, CellKind kind, HeapSegment segment, bool pure) {
+    if (size == 0) size = 1;
+    if (__builtin_expect(size <= kSizeClasses[kNumSizeClasses - 1], 1)) {
+        const size_t cls = size_class_index(size);
+        const size_t lane = cls + (pure ? kNumSizeClasses : 0);
+        Lab& l = labs_[static_cast<size_t>(kind)][lane];
+        const uintptr_t top = reinterpret_cast<uintptr_t>(l.top);
+        if (top + kSizeClasses[cls] <= reinterpret_cast<uintptr_t>(l.limit)) {
+            l.top = reinterpret_cast<char*>(top + kSizeClasses[cls]);
+            // The cells after this one are the next ones handed out: their lines are asked for now, so the stores that fill them do not wait on memory.
+            __builtin_prefetch(reinterpret_cast<char*>(top) + 256, 1, 3);
+            return reinterpret_cast<void*>(top);
+        }
+    }
+    return allocate_in_lane_slow(size, kind, segment, pure);
 }
 
 // A run used up in a block whose free slots are scattered (what a minor leaves where young cells alternate with ones that died): the next run is taken from the
