@@ -2585,7 +2585,9 @@ void collect_free_names(const ASTNode* node,
             }
         }
         for (const auto& info : declared) {
-            if (!info.is_lexical) frame.insert(info.name);  // var/function: function-wide
+            // var/function: function-wide. Not a catch parameter: it binds only in its catch (the TRY_STATEMENT case
+            // gives it a frame of its own), and a read of the name after the catch is a read of the one outside.
+            if (!info.is_lexical && !info.is_catch_param) frame.insert(info.name);
         }
         scope_stack.push_back(std::move(frame));
         collect_free_names(body, scope_stack, in_arrow || nested_is_arrow, free_out, op);
@@ -3345,7 +3347,7 @@ FreeNameSummary summarize_free_names(const ParamList& params,
         }
     }
     for (const auto& info : declared) {
-        if (!info.is_lexical) frame.insert(info.name);
+        if (!info.is_lexical && !info.is_catch_param) frame.insert(info.name);   // (see the nested-function case above)
     }
     scope_stack.push_back(std::move(frame));
     collect_free_names(body, scope_stack, is_arrow, free_names, op);
