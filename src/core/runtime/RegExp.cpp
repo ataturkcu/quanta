@@ -3019,7 +3019,10 @@ bool RegExp::replace_all_literal(const std::string& str, const std::string& repl
 
     out.clear();
     size_t matched_units = 0, matches = 0;     // (for out_units: the subject's units, less those matched, plus the replacement's for each match)
-    std::vector<size_t> last_match_pairs;   // the last match, for the legacy statics
+    // The last match, for the legacy statics: kept in place for a pattern with a few groups (most), in a vector past that.
+    size_t last_small[2 * 8];
+    std::vector<size_t> last_match_pairs;
+    size_t last_n = 0;   // the pairs kept (0: no match yet)
     size_t copied = 0;   // how much of `orig` is already in `out`
     size_t pos = 0;      // where the next search starts
     while (pos <= subject.size()) {
@@ -3028,7 +3031,9 @@ bool RegExp::replace_all_literal(const std::string& str, const std::string& repl
         if (rc < 0) break;
         PCRE2_SIZE* ov = pcre2_get_ovector_pointer(md);
         const size_t ms = ov[0], me = ov[1];
-        last_match_pairs.assign(ov, ov + pcre2_get_ovector_count(md) * 2);
+        last_n = pcre2_get_ovector_count(md);
+        if (last_n <= 8) std::memcpy(last_small, ov, last_n * 2 * sizeof(size_t));
+        else last_match_pairs.assign(ov, ov + last_n * 2);
         append_piece(copied, ms);
         out += replacement;
         matched_units += me - ms;
@@ -3051,7 +3056,8 @@ bool RegExp::replace_all_literal(const std::string& str, const std::string& repl
     }
     append_piece(copied, orig.size());
     if (out_units) *out_units = orig.size() - matched_units + (matches ? matches * Quanta::utf16_length(replacement) : 0);
-    if (!last_match_pairs.empty()) note_legacy_match(str, nullptr, last_match_pairs.data(), last_match_pairs.size() / 2);
+    // (The subject cell when there is one, as exec gives it: the statics then keep the cell, not a copy of its bytes.)
+    if (last_n) note_legacy_match(str, cell, last_n <= 8 ? last_small : last_match_pairs.data(), last_n);
     // The general path leaves it here too: the exec that finally fails resets it. (A non-global pattern's exec neither reads nor writes it.)
     if (!first_only) last_index_ = 0;
     return true;

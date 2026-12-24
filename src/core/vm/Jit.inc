@@ -4754,6 +4754,53 @@ static const void* build_call_scan() {
     a.mov_store32(mem(RBX, static_cast<int32_t>(opt::FrameOff::instr_pc)), R10);      // (where a stack trace names the call)
     a.jmp_reg(RAX);
     a.bind(generic_l);
+#if !defined(QUANTA_JIT_ARCH_A64) && !defined(QUANTA_JIT_WIN64)
+    if (opt::config().mega_calls && opt::config().mega_scan) {
+        // A site with more callees than ways: the thunk the helper's front would find for this site and function (g_mega_calls, the thread's own), entered from
+        // here as a way's would be. The same questions helper_call_fn asks: the site, the function, the count and `new` bit, no collection since, a thunk that stands.
+        Label mega_miss;
+        static_assert(sizeof(MegaCall) == 40, "the stub indexes MegaCall by 40 bytes");
+        a.mov(R10, RAX);
+        a.shr_imm(R10, 4);
+        a.mov(R8, abi::A1);
+        a.shr_imm(R8, 4);
+        a.xor_(R10, R8);
+        a.mov(R8, abi::A1);
+        a.shr_imm(R8, 13);
+        a.xor_(R10, R8);
+        a.and_imm(R10, static_cast<int32_t>(kMegaCalls - 1));
+        a.lea(R10, mem_idx(R10, R10, 4, 0));                    // x5
+        a.mov_imm64(R8, reinterpret_cast<uint64_t>(&g_mega_calls[0]));
+        a.lea(R10, mem_idx(R8, R10, 8, 0));                     // the entry: base + index * 40
+        a.cmp_load(RAX, mem(R10, static_cast<int32_t>(offsetof(MegaCall, ic))));
+        a.jcc(CC_NE, mega_miss);
+        a.cmp_load(abi::A1, mem(R10, static_cast<int32_t>(offsetof(MegaCall, fn_bits))));
+        a.jcc(CC_NE, mega_miss);
+        a.mov(R8, R11);
+        a.and_imm(R8, 0x3F);
+        a.cmp_load(R8, mem(R10, static_cast<int32_t>(offsetof(MegaCall, shape))));
+        a.jcc(CC_NE, mega_miss);
+        a.mov_imm64(R8, reinterpret_cast<uint64_t>(&Collector::sweep_generation_));
+        a.mov_load(R8, mem(R8, 0));
+        a.cmp_load(R8, mem(R10, static_cast<int32_t>(offsetof(MegaCall, gen))));
+        a.jcc(CC_NE, mega_miss);
+        a.mov_load(R10, mem(R10, static_cast<int32_t>(offsetof(MegaCall, nt))));
+        a.cmp8_mem_imm(mem(R10, static_cast<int32_t>(offsetof(NativeThunk, ok))), 1);
+        a.jcc(CC_NE, mega_miss);
+        a.cmp8_mem_imm(mem(R10, static_cast<int32_t>(offsetof(NativeThunk, building))), 0);
+        a.jcc(CC_NE, mega_miss);
+        a.cmp8_mem_imm(mem(R10, static_cast<int32_t>(offsetof(NativeThunk, stale))), 0);
+        a.jcc(CC_NE, mega_miss);
+        a.cmp8_mem_imm(mem(R10, static_cast<int32_t>(offsetof(NativeThunk, closed))), 0);
+        a.jcc(CC_NE, mega_miss);
+        a.mov_load(R10, mem(R10, static_cast<int32_t>(offsetof(NativeThunk, slim))));
+        a.test(R10, R10);
+        a.jcc(CC_E, mega_miss);
+        a.mov(RAX, R10);
+        a.jmp(enter);
+        a.bind(mega_miss);
+    }
+#endif
     a.mov_store(mem(abi::A3, static_cast<int32_t>(8 * opt::kCallFnIcSlot)), RAX);       // (the helper learns which cache it is for)
     a.mov_store(mem(abi::A3, static_cast<int32_t>(8 * opt::kCallFnMetaSlot)), R11);     // (and the call's count of arguments, flags and pc)
     a.mov_imm64(RAX, reinterpret_cast<uint64_t>(generic));

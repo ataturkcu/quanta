@@ -531,6 +531,7 @@ struct Config {
     bool mega_front = true;            // QUANTA_OPT_MEGA_FRONT=0: a megamorphic read's shared-cache probe is not tried first, in a front of its own
     bool wrap_trees = true;            // QUANTA_OPT_WRAP_TREES=0: ToInt32 of a sum of sums of int32 values stays in doubles
     bool rt_own_inline = true;         // QUANTA_OPT_RT_OWN_INLINE=0: a named read left to the runtime reads no own slot in line
+    bool mega_scan = true;             // QUANTA_OPT_MEGA_SCAN: the shared call scan asks the mega table itself
     bool mega_calls = true;            // QUANTA_OPT_MEGA_CALLS=0: a call at a site with more callees than ways looks its thunk up the long way each time
     bool charcode_units = true;        // QUANTA_OPT_CHARCODE_UNITS=0: s.charCodeAt(i) of a long text with multi-byte characters calls the helper every time
     bool charcode_slices = true;       // QUANTA_OPT_CHARCODE_SLICES=0: s.charCodeAt(i) of a slice (a builder's text) calls the helper
@@ -840,6 +841,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_WRAP_TREES")) c.wrap_trees = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_OWN_INLINE")) c.rt_own_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_CALLS")) c.mega_calls = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_MEGA_SCAN")) c.mega_scan = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_STR_INDEX_UNITS")) c.str_index_units = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TYPED_EPOCH")) c.typed_epoch = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TYPED_JIT_DATA")) c.typed_jit_data = std::atoi(e) != 0;
