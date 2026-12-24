@@ -316,7 +316,16 @@ public:
     static String* concat_number(String* s, double number, bool number_first);
     // Where generated code finds what an indexed read of a flat single-byte string needs: the byte and bit of is_cons_, the byte, bits and
     // "single-byte" value of ascii_, and the std::string's pointer and size. False when the layout could not be told (the code then calls).
-    struct JitLayout { uint32_t cons_off, ascii_off, data_ptr_off, data_size_off; uint8_t cons_mask, ascii_mask, ascii_one; };
+    // Whether the bytes are this cell's own (not a rope link or a slice of another's).
+    [[nodiscard]] bool is_flat_cell() const noexcept { return !is_cons_; }
+    struct JitLayout {
+        uint32_t cons_off, ascii_off, data_ptr_off, data_size_off;
+        uint8_t cons_mask, ascii_mask, ascii_one;
+        // A slice (is_cons_ and is_slice_, not is_tail_, all three in the cons byte): its parent, and the byte range of it.
+        uint8_t slice_mask = 0, tail_mask = 0;
+        uint32_t slice_parent_off = 0, slice_offset_off = 0, slice_length_off = 0;
+        bool slices = false;
+    };
     static bool jit_layout(JitLayout& out);
     // A flat cell holding the bytes of a then b, with the bytes in the cell's own allocation. A std::string that does
     // not fit its 15 bytes of local storage costs a second allocation, a second cache line to visit when the string is

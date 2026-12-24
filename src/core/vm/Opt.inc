@@ -532,6 +532,8 @@ struct Config {
     bool wrap_trees = true;            // QUANTA_OPT_WRAP_TREES=0: ToInt32 of a sum of sums of int32 values stays in doubles
     bool rt_own_inline = true;         // QUANTA_OPT_RT_OWN_INLINE=0: a named read left to the runtime reads no own slot in line
     bool mega_calls = true;            // QUANTA_OPT_MEGA_CALLS=0: a call at a site with more callees than ways looks its thunk up the long way each time
+    bool charcode_units = true;        // QUANTA_OPT_CHARCODE_UNITS=0: s.charCodeAt(i) of a long text with multi-byte characters calls the helper every time
+    bool charcode_slices = true;       // QUANTA_OPT_CHARCODE_SLICES=0: s.charCodeAt(i) of a slice (a builder's text) calls the helper
     bool plain_absent = true;          // QUANTA_OPT_PLAIN_ABSENT=0: an element read past an object's elements or at a hole goes the generic way, also where nothing inherited has an index
     bool typed_jit_data = true;        // QUANTA_OPT_TYPED_JIT_DATA=0: a view's data is found through its buffer (three loads), not read from the view
     bool typed_epoch = true;           // QUANTA_OPT_TYPED_EPOCH=0: a loop that calls out checks a typed-array view in full on every read, not only that no buffer was detached
@@ -838,6 +840,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_TYPED_EPOCH")) c.typed_epoch = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TYPED_JIT_DATA")) c.typed_jit_data = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PLAIN_ABSENT")) c.plain_absent = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_CHARCODE_SLICES")) c.charcode_slices = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_CHARCODE_UNITS")) c.charcode_units = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_STR")) c.inline_truthy_str = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COLD_LIVE")) c.cold_live = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_CALL_SCAN")) c.shared_call_scan = std::atoi(e) != 0;
@@ -8098,7 +8102,24 @@ inline QUANTA_JIT_ABI uint64_t helper_call_native(VM::Frame* f, const JitCode::O
     if (!recv_ok) return kNo;
     if (d->special == 1 && d->argc == 1 && args[0].is_number()) {
         // s.charCodeAt(i) for a string and a number: the code unit, or NaN past either end.
-        const Value r(th.as_string()->char_code_at_number(args[0].as_number()));
+        String* str = th.as_string();
+        if (config().charcode_units && str->is_flat_cell() && str->byte_size() >= 256 && !str->is_ascii()) {
+            // A long text with multi-byte characters read unit by unit (a decoder over binary data): once the site has read it about as many times as
+            // decoding all of it costs, its units are copied into the site, where the generated code reads them (the sweep generation keeps a freed and
+            // reused cell from passing for it).
+            auto* wd = const_cast<JitCode::OptUnit::NativeDesc*>(d);
+            const uint64_t cell = reinterpret_cast<uint64_t>(str);
+            if (wd->cc_cand != cell) { wd->cc_cand = cell; wd->cc_cand_hits = 0; }
+            if (++wd->cc_cand_hits * 64 >= str->byte_size() && (wd->cc_cell != cell || wd->cc_gen != Collector::sweep_generation())) {
+                const std::u16string_view u = str->utf16_units(nullptr);
+                wd->cc_buf.assign(u.data(), u.size());
+                wd->cc_units = wd->cc_buf.data();
+                wd->cc_len = wd->cc_buf.size();
+                wd->cc_cell = cell;
+                wd->cc_gen = Collector::sweep_generation();
+            }
+        }
+        const Value r(str->char_code_at_number(args[0].as_number()));
         uint64_t bits;
         std::memcpy(&bits, &r, 8);
         return bits;
@@ -13091,13 +13112,20 @@ inline void Emitter::emit_node(int32_t id) {
             a_.mov(RDX, r);
             a_.shl_imm(RDX, 16);
             a_.shr_imm(RDX, 16);
+            // (A slice of a flat string -- a builder's newest text, a cut of a source -- whose own flag says single-byte: the byte of its parent's buffer at its
+            // offset plus the index, below its length.)
+            const bool slices = slay->slices && config().charcode_slices;
+            Label* slice_path = slices ? &new_label() : nullptr;
             a_.movzx8_load(RCX, mem(RDX, static_cast<int32_t>(slay->cons_off)));
             a_.and32_imm(RCX, slay->cons_mask);
-            a_.jcc(CC_NE, *slow);
+            a_.jcc(CC_NE, slices ? *slice_path : *slow);
+            const bool units = config().charcode_units && g_.tv.sweep_gen;
+            Label* units_path = units ? &new_label() : nullptr;
+            Label& conv = new_label();
             a_.movzx8_load(RCX, mem(RDX, static_cast<int32_t>(slay->ascii_off)));
             a_.and32_imm(RCX, slay->ascii_mask);
             a_.cmp32_imm(RCX, slay->ascii_one);
-            a_.jcc(CC_NE, *slow);
+            a_.jcc(CC_NE, units ? *units_path : *slow);
             const Reg i = use_g(n.b, RAX);
             a_.mov(RCX, i);
             a_.shr_imm(RCX, 52);
@@ -13108,7 +13136,60 @@ inline void Emitter::emit_node(int32_t id) {
             a_.cmp_load(RCX, mem(RDX, static_cast<int32_t>(slay->data_size_off)));
             a_.jcc(CC_AE, *slow);
             a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(slay->data_ptr_off)));
+            Label& load = new_label();
+            if (slices) {
+                a_.jmp(load);
+                a_.bind(*slice_path);
+                a_.movzx8_load(RCX, mem(RDX, static_cast<int32_t>(slay->cons_off)));
+                a_.and32_imm(RCX, slay->cons_mask | slay->slice_mask | slay->tail_mask);
+                a_.cmp32_imm(RCX, slay->cons_mask | slay->slice_mask);
+                a_.jcc(CC_NE, *slow);
+                a_.movzx8_load(RCX, mem(RDX, static_cast<int32_t>(slay->ascii_off)));
+                a_.and32_imm(RCX, slay->ascii_mask);
+                a_.cmp32_imm(RCX, slay->ascii_one);
+                a_.jcc(CC_NE, *slow);
+                const Reg i2 = use_g(n.b, RAX);
+                a_.mov(RCX, i2);
+                a_.shr_imm(RCX, 52);
+                a_.cmp32_imm(RCX, 0x7FF);
+                a_.jcc(CC_E, *slow);
+                a_.movq_to_xmm(XMM15, i2);
+                a_.cvttsd2si64(RCX, XMM15);
+                a_.mov_load32(R11, mem(RDX, static_cast<int32_t>(slay->slice_length_off)));
+                a_.cmp(RCX, R11);
+                a_.jcc(CC_AE, *slow);
+                a_.mov_load32(R11, mem(RDX, static_cast<int32_t>(slay->slice_offset_off)));
+                a_.add(RCX, R11);
+                a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(slay->slice_parent_off)));
+                a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(slay->data_ptr_off)));
+                a_.bind(load);
+            }
             a_.movzx8_load(RCX, mem_idx(RDX, RCX, 1));
+            if (units) {
+                // (A flat string with multi-byte text whose units this site keeps: helper_call_native copied them.)
+                using ND = JitCode::OptUnit::NativeDesc;
+                a_.jmp(conv);
+                a_.bind(*units_path);
+                a_.mov_imm64(R11, reinterpret_cast<uint64_t>(ndesc));
+                a_.cmp_load(RDX, mem(R11, static_cast<int32_t>(offsetof(ND, cc_cell))));
+                a_.jcc(CC_NE, *slow);
+                a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(g_.tv.sweep_gen));
+                a_.mov_load(RCX, mem(RCX, 0));
+                a_.cmp_load(RCX, mem(R11, static_cast<int32_t>(offsetof(ND, cc_gen))));
+                a_.jcc(CC_NE, *slow);
+                const Reg i3 = use_g(n.b, RAX);
+                a_.mov(RCX, i3);
+                a_.shr_imm(RCX, 52);
+                a_.cmp32_imm(RCX, 0x7FF);
+                a_.jcc(CC_E, *slow);
+                a_.movq_to_xmm(XMM15, i3);
+                a_.cvttsd2si64(RCX, XMM15);
+                a_.cmp_load(RCX, mem(R11, static_cast<int32_t>(offsetof(ND, cc_len))));
+                a_.jcc(CC_AE, *slow);
+                a_.mov_load(R11, mem(R11, static_cast<int32_t>(offsetof(ND, cc_units))));
+                a_.movzx16_load(RCX, mem_idx(R11, RCX, 2));
+            }
+            a_.bind(conv);
             a_.cvtsi2sd32(XMM15, RCX);
             a_.movq_from_xmm(RAX, XMM15);
             a_.jmp(*merge);

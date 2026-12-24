@@ -573,6 +573,16 @@ bool String::jit_layout(JitLayout& out) {
     }
     out.data_ptr_off = static_cast<uint32_t>(data_off);
     out.data_size_off = static_cast<uint32_t>(data_off + sizeof(char*));
+    // The slice's flags, which share the cons flag's byte (else the slice form is not offered), and its fields.
+    uint32_t slice_off = 0, tail_off = 0;
+    out.slices = probe([](String* s) { s->is_slice_ = true; }, slice_off, out.slice_mask) && probe([](String* s) { s->is_tail_ = true; }, tail_off, out.tail_mask) &&
+                 slice_off == out.cons_off && tail_off == out.cons_off;
+    if (out.slices) {
+        const size_t sl = static_cast<size_t>(reinterpret_cast<unsigned char*>(&s->slice_) - buf);
+        out.slice_parent_off = static_cast<uint32_t>(sl + offsetof(decltype(s->slice_), parent));
+        out.slice_offset_off = static_cast<uint32_t>(sl + offsetof(decltype(s->slice_), offset));
+        out.slice_length_off = static_cast<uint32_t>(sl + offsetof(decltype(s->slice_), length));
+    }
     return true;
 }
 

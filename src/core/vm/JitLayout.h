@@ -232,6 +232,11 @@ struct JitCode {
             // s.indexOf(c) (special 8, one argument) of one single-byte string s, learned by helper_call_native: s's bits, the sweep generation it was seen
             // in (a sweep could free s and put another string in its cell), and for each byte below 128 one more than its first index in s, or 0.
             uint64_t idx_hay = 0; uint64_t idx_gen = 0; uint16_t idx_table[128] = {};
+            // s.charCodeAt(i) (special 1) of one long string with multi-byte text, learned by helper_call_native once the site has read it often: the
+            // cell's address and the sweep generation it was seen in, and its code units, in a copy the site owns, which the generated code reads.
+            uint64_t cc_cell = 0, cc_gen = 0, cc_len = 0; const char16_t* cc_units = nullptr;
+            uint64_t cc_cand = 0; uint64_t cc_cand_hits = 0;
+            std::u16string cc_buf;
         };
         std::vector<std::unique_ptr<NativeDesc>> natives;
         // A property access the unit makes through the interpreter's generic path (K::Rt): the name, the site's feedback,
