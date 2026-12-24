@@ -3246,7 +3246,10 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
 
     uint32_t capture_count = 0;
     // PCRE2_UNSET convention shared by both backends so result-building below is unchanged.
-    std::vector<PCRE2_SIZE> saved;
+    // (The thread's own buffer, whose room stays from one match to the next: nothing below runs a script or another match before the result is built.)
+    static thread_local std::vector<PCRE2_SIZE> saved_buffer;
+    std::vector<PCRE2_SIZE>& saved = saved_buffer;
+    saved.clear();
     size_t match_start = 0, match_end = 0;
     bool found = false;
 
