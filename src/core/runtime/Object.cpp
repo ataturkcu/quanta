@@ -4451,15 +4451,16 @@ bool Object::is_array_index(const std::string& key, uint32_t* index) const {
         return false;  // No leading zeros (except "0" itself)
     }
 
-    char* end;
-    unsigned long val = std::strtoul(key.c_str(), &end, 10);
-
-    if (end == key.c_str() + key.length() && val <= 0xFFFFFFFEUL) {
-        if (index) *index = static_cast<uint32_t>(val);
-        return true;
+    // (Digits only, at most ten of them, and below 2^32 - 1: read here rather than by strtoul, which a map keyed by numbers asked for on every lookup.)
+    if (key.length() > 10) return false;
+    uint64_t val = 0;
+    for (const char c : key) {
+        if (c < '0' || c > '9') return false;
+        val = val * 10 + static_cast<uint64_t>(c - '0');
     }
-
-    return false;
+    if (val > 0xFFFFFFFEULL) return false;
+    if (index) *index = static_cast<uint32_t>(val);
+    return true;
 }
 
 bool Object::sparse_growth_too_costly(uint32_t index, uint32_t old_size) {

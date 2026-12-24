@@ -486,11 +486,16 @@ bool key_is_canonical_index(const std::string& s, size_t& out_index) {
     if (s.empty()) return false;
     if (s == "0") { out_index = 0; return true; }
     if (s[0] < '1' || s[0] > '9') return false;
-    for (char c : s) if (c < '0' || c > '9') return false;
-    char* end;
-    unsigned long v = std::strtoul(s.c_str(), &end, 10);
-    if (*end != '\0') return false;
-    out_index = static_cast<size_t>(v);
+    // (Read here rather than by strtoul, as strtoul reads it: a value past the largest unsigned long is that largest one.)
+    unsigned long v = 0;
+    bool over = false;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        const unsigned long d = static_cast<unsigned long>(c - '0');
+        if (!over && v > (std::numeric_limits<unsigned long>::max() - d) / 10) over = true;
+        if (!over) v = v * 10 + d;
+    }
+    out_index = over ? static_cast<size_t>(std::numeric_limits<unsigned long>::max()) : static_cast<size_t>(v);
     return true;
 }
 
