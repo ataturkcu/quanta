@@ -1033,6 +1033,7 @@ private:
     int32_t cur_state_ = -1;
     uint32_t cur_pc_ = 0;
     bool state_valid_ = false;
+    std::vector<uint32_t> state_vars_buf_;     // snapshot_at's and complete_defs' list of variables (neither calls the other while using it)
 
     uint32_t u16(uint32_t at) const { return read_u16(F().chunk->code.data(), at); }
     int16_t i16(uint32_t at) const { return read_i16(F().chunk->code.data(), at); }
@@ -1683,7 +1684,8 @@ inline int32_t Builder::snapshot_at(int32_t blk, int32_t fi, uint32_t pc, int32_
     s.func = fi;
     s.pc = pc;
     s.edge_var = edge_var;
-    std::vector<uint32_t> vars;
+    std::vector<uint32_t>& vars = state_vars_buf_;     // (one buffer for every snapshot: a graph takes thousands)
+    vars.clear();
     state_vars(fi, pc, vars);        // the variables the interpreter may read: the rest need no write-back
     for (uint32_t v : vars) {
         const int32_t d = resolve(read_var(v, blk));
@@ -5584,7 +5586,8 @@ inline void Builder::complete_defs() {
     for (int32_t blk : g_.rpo) {
         const std::vector<int32_t> succs = g_.b[blk].succs;
         for (int32_t s : succs) {
-            std::vector<uint32_t> vars;
+            std::vector<uint32_t>& vars = state_vars_buf_;
+            vars.clear();
             state_vars(g_.b[s].func, g_.b[s].start_pc, vars);
             for (uint32_t v : vars) read_var(v, blk);
         }
@@ -17538,11 +17541,20 @@ struct CompileJob {
     std::unique_ptr<Emitter> em;
     std::vector<uint8_t> bytes;
     std::vector<std::pair<uint32_t, uint32_t>> entries;
+    // (kOk) the code, already in pages of its own that the back half mapped writable and copied it into: install patches and seals them; a job
+    // dropped before that gives them back.
+    void* code_mem = nullptr;
+    size_t code_size = 0;
+    uint8_t* code_start = nullptr;
     Result result = kRefused;
     std::atomic<int> state{0};          // 0 queued, 1 running, 2 done
     std::atomic<int>* inflight = nullptr;
     std::chrono::steady_clock::time_point t0;
     double back_ms = 0;
+    CompileJob() = default;
+    CompileJob(const CompileJob&) = delete;
+    CompileJob& operator=(const CompileJob&) = delete;
+    ~CompileJob() { if (code_mem) platform::unmap(code_mem, code_size); }
 };
 
 inline void Graph::capture_thread() {
@@ -17665,6 +17677,7 @@ inline void compile_back(CompileJob& j) {
         j.em = std::make_unique<Emitter>(g);
         j.em->set_native(j.native ? &j.ninfo : nullptr);
         if (!j.em->emit(j.bytes, j.entries)) j.result = CompileJob::kCodegen;
+        else if (!map_code(j.bytes, j.code_mem, j.code_size, j.code_start)) j.code_mem = nullptr;   // (install maps it then)
     }
     j.back_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -17697,14 +17710,21 @@ inline bool compile_install(CompileJob& j, JitCode::OptUnit& unit) {
     // An epoch check compiled to a no-op whose epoch has moved since the build is a jump already.
     const std::vector<FaultSiteOut> fsites = j.em->fault_sites();
     std::vector<EpochSiteOut> esites = j.em->epoch_sites();
-    for (auto it = esites.begin(); it != esites.end();) {
-        if (!epoch_site_holds(it->kind, it->expect)) { epoch_site_jump(bytes.data() + it->off, it->off, it->target); it = esites.erase(it); }
-        else ++it;
-    }
+    // (One pass that keeps the ones that hold: erasing each one that does not, in place, moved the rest of the list down every time.)
+    if (!j.code_mem && !map_code(bytes, j.code_mem, j.code_size, j.code_start)) { j.code_mem = nullptr; return false; }
+    std::erase_if(esites, [&](const EpochSiteOut& e) {
+        if (epoch_site_holds(e.kind, e.expect)) return false;
+        epoch_site_jump(j.code_start + e.off, e.off, e.target);
+        return true;
+    });
     unit.built_deaths = j.built_deaths;
-    if (!alloc_exec(bytes, mem, size, start)) return false;
+    mem = j.code_mem;
+    size = j.code_size;
+    start = j.code_start;
+    j.code_mem = nullptr;           // (the unit's now, or given back by seal_code)
+    if (!seal_code(mem, size)) return false;
     epoch_sites_add(mem, start, esites);
-    fault_sites_add(mem, start, fsites);
+    fault_sites_add(mem, start, fsites, bytes.size());
     if (perfmap::enabled()) {
         const Function* owner = j.owner;
         // (A native thunk is named for the callee it stands for.)

@@ -88,7 +88,7 @@
 #endif
 #endif
 
-namespace Quanta::prof_phase { volatile int g_current = 0; }
+namespace Quanta::prof_phase { thread_local volatile int g_current = 0; }
 
 namespace Quanta {
 

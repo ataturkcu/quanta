@@ -1360,6 +1360,8 @@ inline void note(const void* start, size_t size, const char* kind, const char* n
 }  // namespace perfmap
 
 bool alloc_exec(const std::vector<uint8_t>& bytes, void*& mem, size_t& size, uint8_t*& start);
+bool map_code(const std::vector<uint8_t>& bytes, void*& mem, size_t& size, uint8_t*& start);
+bool seal_code(void* mem, size_t size);
 
 // Loads the Object* of an object-tagged receiver in rax, or branches to `miss`.
 void stub_unbox_object(Assembler& a, Label& miss) {
@@ -2810,26 +2812,37 @@ void Compiler::emit_insn(size_t idx) {
 // functions that each began on a page boundary would all compete for the same
 // handful of L1 instruction-cache sets, and the hot head of every one of them
 // would evict the others'.
-bool alloc_exec(const std::vector<uint8_t>& bytes, void*& mem, size_t& size, uint8_t*& start) {
-    static uint32_t counter = 0;
+// The two halves of alloc_exec. The first maps the pages writable and copies the code in: what it costs is mostly the kernel's, giving the fresh pages
+// (zeroed) as the copy touches them, and the optimizing tier does it on its compile thread. The second, on the thread that runs the code, holds the
+// mapping to the budget and makes it executable (never writable again while it can run).
+bool map_code(const std::vector<uint8_t>& bytes, void*& mem, size_t& size, uint8_t*& start) {
+    static std::atomic<uint32_t> counter{0};
     const size_t page = platform::page_size();
     const size_t lines = page / 64;
-    const size_t offset = (static_cast<size_t>(counter++) * 7 % lines) * 64;
+    const size_t offset = (static_cast<size_t>(counter.fetch_add(1, std::memory_order_relaxed)) * 7 % lines) * 64;
     // (Sixteen bytes past the code are mapped as well: a decoder that reads a whole instruction's window ahead, as valgrind's does, then does not run off
     // the mapping after a last instruction that ends on the page's end.)
     size = (offset + bytes.size() + 16 + page - 1) / page * page;
-    if (g_cfg.mapped_bytes + size > g_cfg.max_mapped_bytes) return false;
     void* p = platform::map_writable(size);
     if (!p) return false;
     std::memcpy(static_cast<uint8_t*>(p) + offset, bytes.data(), bytes.size());
-    // Written once, then never writable again while it can run.
-    if (!platform::make_executable(p, size)) { platform::unmap(p, size); return false; }
     mem = p;
     start = static_cast<uint8_t*>(p) + offset;
+    return true;
+}
+bool seal_code(void* mem, size_t size) {
+    if (g_cfg.mapped_bytes + size > g_cfg.max_mapped_bytes || !platform::make_executable(mem, size)) { platform::unmap(mem, size); return false; }
     g_cfg.mapped_bytes += size;
 #if defined(__linux__) && defined(__x86_64__)
-    prof::note_code(p, size);
+    prof::note_code(mem, size);
 #endif
+    return true;
+}
+bool alloc_exec(const std::vector<uint8_t>& bytes, void*& mem, size_t& size, uint8_t*& start) {
+    // (The budget is asked first as well: a unit it turns down is not mapped at all.)
+    if (g_cfg.mapped_bytes + bytes.size() > g_cfg.max_mapped_bytes) return false;
+    if (!map_code(bytes, mem, size, start)) return false;
+    if (!seal_code(mem, size)) { mem = nullptr; return false; }
     return true;
 }
 
@@ -3164,20 +3177,37 @@ inline bool epoch_site_holds(uint8_t kind, uint64_t expect) {
     return epoch_now(kind) == expect;
 }
 inline void fault_sites_forget(void* mem);
+inline void fault_sites_forget_all(const std::vector<void*>& sorted_mems);
+// While the reclaim pass frees units (opt_reclaim), the units' sites are collected here and taken off the lists in one pass at its end: each list walked once
+// for every unit it frees was most of what the pass cost. Nothing makes or runs code between, so a site of a freed unit is never looked at meanwhile.
+static thread_local std::vector<void*>* g_epoch_forget_batch = nullptr;
 inline void epoch_sites_forget(void* mem) {
+    if (g_epoch_forget_batch) { g_epoch_forget_batch->push_back(mem); return; }
     for (auto& v : g_epoch_sites)
         if (!v.empty()) std::erase_if(v, [mem](const EpochSiteReg& r) { return r.mem == mem; });
     fault_sites_forget(mem);
 }
+inline void epoch_sites_forget_all(std::vector<void*>& mems) {
+    if (mems.empty()) return;
+    std::sort(mems.begin(), mems.end());
+    for (auto& v : g_epoch_sites)
+        if (!v.empty()) std::erase_if(v, [&mems](const EpochSiteReg& r) { return std::binary_search(mems.begin(), mems.end(), r.mem); });
+    fault_sites_forget_all(mems);
+}
 // ---- type checks left to a memory access (Emitter::fault_sites) ----
 // Each unit's accesses that stand for a type check, by address: a fault at one of them (a value of another tag made an address the hardware refuses)
-// continues at the check's deoptimization. Kept sorted for the handler, which runs on the thread whose code faulted and only reads.
+// continues at the check's deoptimization. Kept per unit (the units sorted by where their code is, each one's sites by offset) for the handler, which runs
+// on the thread whose code faulted and only reads: one sorted list of every site had each new unit's sites inserted one at a time into the middle of it.
 struct FaultSiteOut { uint32_t off; uint32_t target; };
-struct FaultSiteReg { uintptr_t at; uintptr_t target; void* mem; };
-inline constinit thread_local std::vector<FaultSiteReg>* g_fault_sites = nullptr;
-inline void fault_sites_add(void* mem, uint8_t* start, const std::vector<FaultSiteOut>& sites);
+struct FaultUnit { uintptr_t lo, hi; void* mem; std::vector<FaultSiteOut> sites; };    // [lo, hi): the unit's code; sites by off, from lo
+inline constinit thread_local std::vector<FaultUnit>* g_fault_units = nullptr;
+inline void fault_sites_add(void* mem, uint8_t* start, const std::vector<FaultSiteOut>& sites, size_t code_bytes);
 inline void fault_sites_forget(void* mem) {
-    if (g_fault_sites && !g_fault_sites->empty()) std::erase_if(*g_fault_sites, [mem](const FaultSiteReg& r) { return r.mem == mem; });
+    if (g_fault_units && !g_fault_units->empty()) std::erase_if(*g_fault_units, [mem](const FaultUnit& u) { return u.mem == mem; });
+}
+inline void fault_sites_forget_all(const std::vector<void*>& sorted_mems) {
+    if (g_fault_units && !g_fault_units->empty())
+        std::erase_if(*g_fault_units, [&sorted_mems](const FaultUnit& u) { return std::binary_search(sorted_mems.begin(), sorted_mems.end(), u.mem); });
 }
 #include "Opt.inc"
 #if defined(__linux__) && defined(__x86_64__)
@@ -3235,15 +3265,24 @@ inline struct sigaction g_old_segv{}, g_old_bus{};
 inline void fault_handler(int sig, siginfo_t* info, void* ucv) {
     auto* uc = static_cast<ucontext_t*>(ucv);
     const uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
-    if (const std::vector<FaultSiteReg>* v = g_fault_sites; v && !v->empty()) {
-        size_t lo = 0, hi = v->size();
+    if (const std::vector<FaultUnit>* v = g_fault_units; v && !v->empty()) {
+        size_t lo = 0, hi = v->size();          // the first unit that starts past pc
         while (lo < hi) {
             const size_t mid = (lo + hi) / 2;
-            if ((*v)[mid].at < pc) lo = mid + 1; else hi = mid;
+            if ((*v)[mid].lo <= pc) lo = mid + 1; else hi = mid;
         }
-        if (lo < v->size() && (*v)[lo].at == pc) {
-            uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>((*v)[lo].target);
-            return;
+        if (lo > 0 && pc < (*v)[lo - 1].hi) {
+            const FaultUnit& u = (*v)[lo - 1];
+            const uint32_t off = static_cast<uint32_t>(pc - u.lo);
+            size_t a = 0, b = u.sites.size();
+            while (a < b) {
+                const size_t mid = (a + b) / 2;
+                if (u.sites[mid].off < off) a = mid + 1; else b = mid;
+            }
+            if (a < u.sites.size() && u.sites[a].off == off) {
+                uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(u.lo + u.sites[a].target);
+                return;
+            }
         }
     }
     // Not one of ours: what was there before.
@@ -3255,7 +3294,7 @@ inline void fault_handler(int sig, siginfo_t* info, void* ucv) {
     sigemptyset(&dfl.sa_mask);
     sigaction(sig, &dfl, nullptr);      // (the access runs again and the default action takes the process)
 }
-inline void fault_sites_add(void* mem, uint8_t* start, const std::vector<FaultSiteOut>& sites) {
+inline void fault_sites_add(void* mem, uint8_t* start, const std::vector<FaultSiteOut>& sites, size_t code_bytes) {
     if (sites.empty()) return;
     static std::once_flag once;
     std::call_once(once, [] {
@@ -3266,14 +3305,14 @@ inline void fault_sites_add(void* mem, uint8_t* start, const std::vector<FaultSi
         sigaction(SIGSEGV, &sa, &g_old_segv);
         sigaction(SIGBUS, &sa, &g_old_bus);      // (an address the hardware refuses through rbp or rsp is a stack-segment fault: SIGBUS, not SIGSEGV)
     });
-    if (!g_fault_sites) g_fault_sites = new std::vector<FaultSiteReg>();
-    for (const auto& e : sites) {
-        const FaultSiteReg r{reinterpret_cast<uintptr_t>(start + e.off), reinterpret_cast<uintptr_t>(start + e.target), mem};
-        g_fault_sites->insert(std::lower_bound(g_fault_sites->begin(), g_fault_sites->end(), r, [](const FaultSiteReg& a, const FaultSiteReg& b) { return a.at < b.at; }), r);
-    }
+    if (!g_fault_units) g_fault_units = new std::vector<FaultUnit>();
+    FaultUnit u{reinterpret_cast<uintptr_t>(start), reinterpret_cast<uintptr_t>(start) + code_bytes, mem, sites};
+    std::sort(u.sites.begin(), u.sites.end(), [](const FaultSiteOut& a, const FaultSiteOut& b) { return a.off < b.off; });
+    auto at = std::lower_bound(g_fault_units->begin(), g_fault_units->end(), u.lo, [](const FaultUnit& x, uintptr_t lo) { return x.lo < lo; });
+    g_fault_units->insert(at, std::move(u));
 }
 #else
-inline void fault_sites_add(void*, uint8_t*, const std::vector<FaultSiteOut>&) {}
+inline void fault_sites_add(void*, uint8_t*, const std::vector<FaultSiteOut>&, size_t) {}
 #endif
 inline void forget_pending_thunk_compile(const BytecodeChunk* chunk) { opt::g_pending_compiles.erase({chunk, 0u, true}); }
 
@@ -3561,11 +3600,15 @@ bool opt_reclaim() {
     if (!ranges.empty()) {
         std::unique_ptr<bool[]> hit(new bool[ranges.size()]());
         Collector::stack_words_hit(ranges.data(), ranges.size(), hit.get());
+        std::vector<void*> forget;
+        g_epoch_forget_batch = &forget;
         for (size_t i = 0; i < who.size(); i++) {
             if (hit[i]) continue;
             freed += who[i].first->opt_units[who[i].second].mem_size;
             opt_unit_release(who[i].first->opt_units[who[i].second]);
         }
+        g_epoch_forget_batch = nullptr;
+        epoch_sites_forget_all(forget);
     }
     if (opt::config().log) std::fprintf(stderr, "[opt] reclaim: %zu units given up, %zu bytes freed, %zu bytes alive\n", killed, freed, g_cfg.opt_live_bytes);
     return freed > 0;
