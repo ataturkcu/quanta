@@ -563,6 +563,9 @@ struct Config {
     bool desc_miss_read = true;
     bool desc_known_own = true;
     bool coalesce_add = true;
+    bool chain_layout = true;          // QUANTA_OPT_CHAIN_LAYOUT: a jump's one-predecessor target is laid out after it
+    bool array_ctor = true;            // QUANTA_OPT_ARRAY_CTOR: `new Array()` as `[]`
+    bool phi_hints = true;             // QUANTA_OPT_PHI_HINTS: a phi and its inputs prefer one register
     bool coalesce_bits = true;
     bool share_phi_slots = true;
     bool spill_cache_fallthrough = true;
@@ -861,6 +864,9 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DESC_MISS_READ")) c.desc_miss_read = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_DESC_KNOWN_OWN")) c.desc_known_own = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COALESCE_ADD")) c.coalesce_add = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_PHI_HINTS")) c.phi_hints = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_ARRAY_CTOR")) c.array_ctor = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_CHAIN_LAYOUT")) c.chain_layout = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COALESCE_BITS")) c.coalesce_bits = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_SHARE_PHI_SLOTS")) c.share_phi_slots = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_SPILL_FALL")) c.spill_cache_fallthrough = std::atoi(e) != 0;
@@ -1141,6 +1147,7 @@ private:
     bool ctor_plan(Function* fn, Graph::CtorPlan& plan, uint32_t& insns, bool make_desc);
     bool block_is_cold(int32_t fi, int32_t blk) const;
     bool native_call(const Insn& in);
+    bool array_ctor_call(const Insn& in);
     bool native_by_rules(Function* fn, int32_t callee_node, Function* check_fn, int32_t this_node, uint32_t start, uint32_t argc, const std::function<void()>& pre);
     void map_scopes(Func& fx);
     int scope_slot(Func& fx, uint32_t pc, const std::string* key);
@@ -3646,7 +3653,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                 }
                 return true;
             }
-            return op == Op::Construct ? call_fn(in) : (native_call(in) || call_fn(in));
+            return op == Op::Construct ? (array_ctor_call(in) || call_fn(in)) : (native_call(in) || array_ctor_call(in) || call_fn(in));
         }
         if (!inline_enter(in, callee, ended)) {
             // The blocks of the callee are already wired in: it is all or nothing, so build again without this site.
@@ -4169,6 +4176,31 @@ inline int Builder::typed_kind(uint32_t fb_pc) const {
     default:
         return -1;
     }
+}
+
+// `new Array()` and `Array()` with no argument, of the realm's own Array: an empty array, made as `[]` makes one (ArrayCreate(0), whose prototype is the realm's
+// Array.prototype: the realm of the code, which is the constructor's, as the identity check holds). The call through the runtime made the array the same way,
+// after a native call's whole way in.
+inline bool Builder::array_ctor_call(const Insn& in) {
+    if (!config().array_ctor || !config().natives || !g_.frame) return false;
+    const Op op = static_cast<Op>(in.op);
+    if (op != Op::Construct && op != Op::Call) return false;
+    const auto* fbk = F().chunk->ic_feedback.get();
+    if (!fbk) return false;
+    Function* fn = nullptr;
+    for (const auto& cs : fbk->call_sites) if (cs.pc == in.pc && !cs.mega && cs.n == 1) fn = cs.fns[0];
+    if (!fn || !fn->is_native() || fn->bound()) return false;
+    if (avoid_ && avoid_->fallback.count({F().chunk, in.pc})) return false;
+    const uint8_t* code = F().chunk->code.data();
+    const uint32_t callee_r = F().var_base + code[in.pc + 1];
+    const uint32_t argc = code[in.pc + 3];
+    if (argc != 0 || callee_r >= F().acc_var) return false;
+    Object* global = g_.frame->ctx->get_global_object();
+    const Value ac = global ? global->get_property("Array") : Value();
+    if (!ac.is_function() || ac.as_function() != fn) return false;
+    guarded(K::CheckFn, Rep::None, tagged(value(callee_r)), -1, 1, reinterpret_cast<uint64_t>(fn));
+    set(acc(), guarded(K::NewArray, Rep::Tagged, -1, -1, 0));
+    return true;
 }
 
 inline bool Builder::native_call(const Insn& in) {
@@ -10880,6 +10912,27 @@ inline bool Emitter::allocate() {
     bstart_.assign(g_.b.size(), -1);
     bend_.assign(g_.b.size(), -1);
     order_ = g_.rpo;
+    if (config().chain_layout) {
+        // A block whose one way in is a jump from the block before it is laid out right after that block, where the jump becomes a fall-through (the moves of a
+        // merge's edge, the second half of a split arm). It stays after its one predecessor, so every block still comes after the blocks that dominate it.
+        std::vector<uint8_t> placed(g_.b.size(), 0);
+        std::vector<int32_t> chained;
+        chained.reserve(order_.size());
+        for (int32_t blk : g_.rpo) {
+            if (placed[blk]) continue;
+            int32_t at = blk;
+            for (;;) {
+                placed[at] = 1;
+                chained.push_back(at);
+                const Term& t = g_.b[at].term;
+                if (t.kind != T::Jump || t.t < 0) break;
+                const int32_t nx = t.t;
+                if (placed[nx] || g_.b[nx].preds.size() != 1 || g_.b[nx].preds[0] != at || g_.b[nx].synthetic) break;
+                at = nx;
+            }
+        }
+        if (chained.size() == order_.size()) order_ = std::move(chained);
+    }
     int32_t p = 0;
     for (int32_t blk : order_) {
         bstart_[blk] = p;
@@ -11042,7 +11095,7 @@ inline bool Emitter::allocate() {
 
     // How much each value is used, a use in a loop counting 8 times a use outside it for every level of nesting (the natural loops of the back edges).
     std::vector<int32_t> depth(g_.b.size(), 0), rpo_index(g_.b.size(), -1);
-    for (size_t i = 0; i < order_.size(); i++) rpo_index[order_[i]] = static_cast<int32_t>(i);
+    for (size_t i = 0; i < g_.rpo.size(); i++) rpo_index[g_.rpo[i]] = static_cast<int32_t>(i);      // (the back edges are those of the reverse post-order, whatever the layout)
     for (int32_t blk : order_)
         for (int32_t sc : g_.b[blk].succs) {
             if (rpo_index[sc] < 0 || rpo_index[sc] > rpo_index[blk]) continue;
@@ -11169,7 +11222,31 @@ inline bool Emitter::allocate() {
             }
         }
         if (freem) {
-            const int bit = __builtin_ctz(freem);
+            int bit = __builtin_ctz(freem);
+            if (config().phi_hints) {
+                // A register a phi and its inputs can share: the move on that edge is then no move. A phi takes the register of an input already made (the
+                // inputs of a merge come before it); an input takes the register of its phi when the phi is made already (a loop's), else that of another
+                // input of the same phi (the other arm of the merge).
+                auto bit_of = [&](int32_t o) -> int {
+                    if (o < 0 || o == id || !needs_loc(o) || (g_.n[o].rep == Rep::F64) != fp) return -1;
+                    const Loc& l = loc_[o];
+                    if (fp ? l.kind != kXmm : l.kind != kGpr) return -1;
+                    const int b = fp ? static_cast<int>(l.reg) : gpr_index(l.reg);
+                    return (b >= 0 && ((freem >> b) & 1)) ? b : -1;
+                };
+                int want = -1;
+                const Node& nd = g_.n[id];
+                if (nd.op == K::Phi) {
+                    for (int32_t in : nd.ins) if ((want = bit_of(in)) >= 0) break;
+                } else {
+                    for (int32_t ph : phi_users[id]) {
+                        if ((want = bit_of(ph)) >= 0) break;
+                        for (int32_t in : g_.n[ph].ins) if ((want = bit_of(in)) >= 0) break;
+                        if (want >= 0) break;
+                    }
+                }
+                if (want >= 0) bit = want;
+            }
             freem &= ~(1u << bit);
             if (fp) { loc_[id] = {kXmm, static_cast<uint8_t>(bit), -1}; used_xmm_ |= 1u << bit; }
             else { loc_[id] = {kGpr, static_cast<uint8_t>(kGprPool[bit]), -1}; used_gpr_ |= 1u << bit; }
