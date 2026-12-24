@@ -1034,6 +1034,7 @@ private:
     uint32_t cur_pc_ = 0;
     bool state_valid_ = false;
     std::vector<uint32_t> state_vars_buf_;     // snapshot_at's and complete_defs' list of variables (neither calls the other while using it)
+    std::vector<std::pair<uint32_t, int32_t>> snap_defs_buf_;   // snapshot_at's definitions before they are kept (read_var never takes a snapshot)
 
     uint32_t u16(uint32_t at) const { return read_u16(F().chunk->code.data(), at); }
     int16_t i16(uint32_t at) const { return read_i16(F().chunk->code.data(), at); }
@@ -1680,22 +1681,26 @@ inline int32_t Builder::snapshot_at(int32_t blk, int32_t fi, uint32_t pc, int32_
     if (config().snap_reuse && last_snap_.blk == blk && last_snap_.fi == fi && last_snap_.pc == pc && last_snap_.edge == edge_var && last_snap_.writes == var_writes_ &&
         last_snap_.index >= 0 && last_snap_.index + 1 == static_cast<int32_t>(g_.states.size()))
         return last_snap_.index;
+    std::vector<uint32_t>& vars = state_vars_buf_;     // (one buffer for every snapshot: a graph takes thousands)
+    vars.clear();
+    state_vars(fi, pc, vars);        // the variables the interpreter may read: the rest need no write-back
+    // (The definitions are gathered in a buffer that every snapshot reuses, and a state that keeps them gets them in one allocation of their size.)
+    std::vector<std::pair<uint32_t, int32_t>>& defs = snap_defs_buf_;
+    defs.clear();
+    for (uint32_t v : vars) {
+        const int32_t d = resolve(read_var(v, blk));
+        if (d == kMem || is_own_load(v, d)) continue;
+        defs.push_back({v, d});
+    }
+    if (!g_.states.empty() && g_.states.back().func == fi && g_.states.back().pc == pc && g_.states.back().edge_var == edge_var && g_.states.back().defs == defs) {
+        last_snap_ = {blk, fi, edge_var, static_cast<int32_t>(g_.states.size() - 1), pc, var_writes_};
+        return static_cast<int32_t>(g_.states.size() - 1);
+    }
     State s;
     s.func = fi;
     s.pc = pc;
     s.edge_var = edge_var;
-    std::vector<uint32_t>& vars = state_vars_buf_;     // (one buffer for every snapshot: a graph takes thousands)
-    vars.clear();
-    state_vars(fi, pc, vars);        // the variables the interpreter may read: the rest need no write-back
-    for (uint32_t v : vars) {
-        const int32_t d = resolve(read_var(v, blk));
-        if (d == kMem || is_own_load(v, d)) continue;
-        s.defs.push_back({v, d});
-    }
-    if (!g_.states.empty() && g_.states.back().func == s.func && g_.states.back().pc == s.pc && g_.states.back().edge_var == s.edge_var && g_.states.back().defs == s.defs) {
-        last_snap_ = {blk, fi, edge_var, static_cast<int32_t>(g_.states.size() - 1), pc, var_writes_};
-        return static_cast<int32_t>(g_.states.size() - 1);
-    }
+    s.defs.assign(defs.begin(), defs.end());
     g_.states.push_back(std::move(s));
     last_snap_ = {blk, fi, edge_var, static_cast<int32_t>(g_.states.size() - 1), pc, var_writes_};
     return static_cast<int32_t>(g_.states.size() - 1);
