@@ -525,6 +525,7 @@ struct Config {
     bool inline_apply = true;          // QUANTA_OPT_INLINE_APPLY=0: `f.apply(this, arguments)` in an inlined callee is not inlined
     bool strict_any = true;            // QUANTA_OPT_STRICT_ANY=0: `===` assumes numbers unless one side is undefined, null or a boolean
     bool inline_charcode = true;       // QUANTA_OPT_CHARCODE=0: s.charCodeAt(i) always calls the helper
+    bool proto_mega_probe = true;      // QUANTA_OPT_PROTO_MEGA_PROBE=0: a read at a site past its prototype entries does not ask the shared cache
     bool str_index_units = true;       // QUANTA_OPT_STR_INDEX_UNITS=0: s[i] of a string with multi-byte text takes the runtime's keyed read
     bool inline_truthy_str = true;     // QUANTA_OPT_TRUTHY_STR=0: a string's truth is the helper's
     bool callee_env_names = true;      // QUANTA_OPT_CALLEE_ENV_NAMES=0: an inlined callee's by-name read of its own scope asks the runtime each time (as before)
@@ -819,6 +820,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_ENV")) c.thunk_env = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_INSNS")) c.thunk_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_CHARCODE")) c.inline_charcode = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_PROTO_MEGA_PROBE")) c.proto_mega_probe = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_STR_INDEX_UNITS")) c.str_index_units = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_STR")) c.inline_truthy_str = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COLD_LIVE")) c.cold_live = std::atoi(e) != 0;
@@ -8893,9 +8895,11 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, u
         }
         if (d->is_length && obj->get_type() == Object::ObjectType::TypedArray && VM::typed_length_ok(obj))
             return std::bit_cast<uint64_t>(Value(static_cast<double>(static_cast<TypedArrayBase*>(obj)->length())));
-        // A site that has seen too many shapes: the cache all such sites share.
+        // A site that has seen too many shapes, or too many prototypes (a method called on the nodes of a dozen classes): the cache all such sites share,
+        // which their misses fill (helper_rt_getnamed_slow), as the interpreter's read asks it past its own entries.
         Value shared;
-        if (d->slot->peek() && d->slot->peek()->mega && VM::mega_probe(obj, d->name, shared)) return std::bit_cast<uint64_t>(shared);
+        if (const FeedbackBody* fb = d->slot->peek(); fb && (fb->mega || (fb->proto_mega && config().proto_mega_probe)) && VM::mega_probe(obj, d->name, shared))
+            return std::bit_cast<uint64_t>(shared);
     }
     // A site the optimized code reaches before the interpreter ever did still learns here. The owner is the running frame's own, or an inlined callee's, which the unit keeps
     // alive (jit_trace marks it, and with it the executable whose feedback this site is in), so what the site learns is traced.
