@@ -528,6 +528,7 @@ struct Config {
     bool proto_mega_probe = true;      // QUANTA_OPT_PROTO_MEGA_PROBE=0: a read at a site past its prototype entries does not ask the shared cache
     bool mega_front = true;            // QUANTA_OPT_MEGA_FRONT=0: a megamorphic read's shared-cache probe is not tried first, in a front of its own
     bool wrap_trees = true;            // QUANTA_OPT_WRAP_TREES=0: ToInt32 of a sum of sums of int32 values stays in doubles
+    bool rt_own_inline = true;         // QUANTA_OPT_RT_OWN_INLINE=0: a named read left to the runtime reads no own slot in line
     bool str_index_units = true;       // QUANTA_OPT_STR_INDEX_UNITS=0: s[i] of a string with multi-byte text takes the runtime's keyed read
     bool inline_truthy_str = true;     // QUANTA_OPT_TRUTHY_STR=0: a string's truth is the helper's
     bool callee_env_names = true;      // QUANTA_OPT_CALLEE_ENV_NAMES=0: an inlined callee's by-name read of its own scope asks the runtime each time (as before)
@@ -825,6 +826,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_MEGA_PROBE")) c.proto_mega_probe = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_FRONT")) c.mega_front = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_WRAP_TREES")) c.wrap_trees = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_RT_OWN_INLINE")) c.rt_own_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_STR_INDEX_UNITS")) c.str_index_units = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_STR")) c.inline_truthy_str = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COLD_LIVE")) c.cold_live = std::atoi(e) != 0;
@@ -13457,6 +13459,49 @@ inline void Emitter::emit_node(int32_t id) {
         // up the chain of an object here, with no call and nothing saved; anything else (not an object, Symbol.hasInstance defined anywhere, no prototype
         // made yet, a proxy on the chain) goes the generic way below.
         Label* fast_done = nullptr;
+        if (n.aux == kRtGetNamed && n.a >= 0 && config().rt_own_inline) {
+            // A named read left to the runtime (its speculation failed in an earlier build, or it was made before its site had learned) at a site whose entries are
+            // plain own slots of ordinary objects: the slot of a receiver of one of those shapes, read here with no call and nothing to leave by; any other receiver
+            // is the helper's. (The entries as they stand now; the helper keeps serving the others.)
+            const FeedbackBody* fb = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(n.imm)->slot->peek();
+            uint64_t words[4];
+            uint32_t slots[4];
+            uint8_t cnt = 0;
+            if (fb && !fb->mega && fb->count >= 1 && fb->count <= 4) {
+                for (uint8_t k = 0; k < fb->count; k++) {
+                    const FeedbackSlot::Entry& e = fb->entries[k];
+                    if (e.is_accessor || (e.word & FeedbackBody::Entry::kSlow) || (e.word & FeedbackBody::Entry::kTypeBits) != static_cast<uint64_t>(Object::ObjectType::Ordinary)) { cnt = 0; break; }
+                    words[cnt] = e.word;
+                    slots[cnt] = e.slot_index;
+                    cnt++;
+                }
+            }
+            if (cnt) {
+                Label& slow = new_label();
+                fast_done = &new_label();
+                const Reg v = use_g(n.a, RAX);
+                a_.mov(RCX, v);
+                a_.shr_imm(RCX, 48);
+                a_.cmp32_imm(RCX, 0x7FF7);
+                a_.jcc(CC_NE, slow);
+                a_.mov(RCX, v);
+                a_.shl_imm(RCX, 16);
+                a_.shr_imm(RCX, 16);
+                a_.test8_mem_imm(mem(RCX, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
+                a_.jcc(CC_NE, slow);
+                a_.mov_load(RDX, mem(RCX, static_cast<int32_t>(JitObjectLayout::shape())));
+                for (uint8_t k = 0; k < cnt; k++) {
+                    Label& miss = new_label();
+                    cmp_word(RDX, words[k], R11);
+                    a_.jcc(CC_NE, miss);
+                    a_.mov_load(RCX, mem(RCX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                    a_.mov_load(RAX, mem(RCX, static_cast<int32_t>(slots[k] * sizeof(Value))));
+                    a_.jmp(*fast_done);
+                    a_.bind(miss);
+                }
+                a_.bind(slow);
+            }
+        }
         if (n.aux == kRtToPropKey && n.a >= 0) {
             // Already a key (a string, or for ToPropertyKey a number): itself, with no call.
             const bool strict = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(n.imm)->t_type != 0;
