@@ -602,6 +602,14 @@ struct FeedbackBody {
     bool str_length = false;
     // Likewise for the `length` of a typed array, while the original getter is what the chain resolves it to.
     bool ta_length = false;
+    // The view the interpreter met there (its shape word and element type), for the optimizing tier's inline length; ta_mixed once it met another.
+    bool ta_mixed = false;
+    uint8_t ta_kind = 0;
+    uint64_t ta_word = 0;
+    void note_ta_view(uint64_t word, uint8_t kind) {
+        if (!ta_word) { ta_word = word; ta_kind = kind; }
+        else if (ta_word != word || ta_kind != kind) ta_mixed = true;
+    }
 
     // SetNamed-only: caches adding a brand-new own property (a shape
     // transition), keyed by the shape BEFORE the add. `proto_epoch` is

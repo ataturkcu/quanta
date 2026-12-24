@@ -143,6 +143,7 @@ enum class K : uint8_t {
     RootEnv,              // -> the environment the root's frame runs in (only where nothing in the root's chunk changes it), deopt when there is none
     StrLen,               // Ptr a (a string): its length in bytes, F64; deopt unless it is flat and single-byte (a for-of over it in the index form)
     StrElem,              // Ptr a (a string), I32 b: the one-character string of byte b, Tagged; deopt unless it is flat, single-byte and b is in it, or the thread's cell is not there
+    TypedLen,             // Ptr a (a view CheckTyped vouched for) -> F64: its length; like TypedData, the same for as long as nothing runs script
 };
 
 struct Node {
@@ -368,7 +369,7 @@ struct Graph {
 
 inline const char* kname(K k) {
     static const char* names[] = {
-        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp", "CheckKey", "CheckTyped", "TypedData", "RawF64", "TruncKey", "StorePoly", "LoadBfly", "EnvHop", "CheckEnvLayout", "RootEnv", "StrLen", "StrElem"};
+        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp", "CheckKey", "CheckTyped", "TypedData", "RawF64", "TruncKey", "StorePoly", "LoadBfly", "EnvHop", "CheckEnvLayout", "RootEnv", "StrLen", "StrElem", "TypedLen"};
     return names[static_cast<int>(k)];
 }
 inline const char* rname(Rep r) {
@@ -581,6 +582,7 @@ struct Config {
     bool thunk_apply = true;         // a native thunk inlines a callee that passes its arguments on (`f.apply(this, arguments)`) (QUANTA_OPT_THUNK_APPLY)
     bool fuse_concat = true;         // `x + y + z` of primitives joined at once, with no string made for x + y (QUANTA_OPT_FUSE_CONCAT)
     bool inline_typed_length = true; // `ta.length` of a typed array the site has answered for is read inline (QUANTA_OPT_INLINE_TYPED_LENGTH)
+    bool typed_len_node = true;      // ... and as a node of its own (K::TypedLen) when the site has met one shape and element type of view (QUANTA_OPT_TYPED_LEN)
     bool elem_nonneg = true;        // the same for an array element read's index (QUANTA_OPT_ELEM_NONNEG)      // an integer product asks its factors' signs (for -0) only when it is zero, on the cold side (QUANTA_OPT_LAZY_MUL_ZERO)
     bool typed_nonneg = true;       // a typed array index read only as one is not sign-checked (the access's own compare does it) (QUANTA_OPT_TYPED_NONNEG)
     bool root_env_store = true;      // a root's store into its own scope chain goes through the scope nodes its loads use (QUANTA_OPT_ROOT_ENV_STORE)
@@ -882,6 +884,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_COND")) c.hoist_cond = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_LAZY_MUL_ZERO")) c.lazy_mul_zero = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPED_LENGTH")) c.inline_typed_length = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_TYPED_LEN")) c.typed_len_node = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_FUSE_CONCAT")) c.fuse_concat = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_APPLY")) c.thunk_apply = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MIXED_POLY")) c.mixed_poly = std::atoi(e) != 0;
@@ -1319,6 +1322,29 @@ private:
         if (op == K::CheckShape && aux == 0 && config().shape_facts) shape_facts_guard(imm);
         return id;
     }
+    // The prototype through which a view of shape `word` and element type `kind` answers `length` from its length field (Interpreter.cpp, typed_length_ok,
+    // for a view the builder knows only by its shape word), or null: the realm's own prototype for the kind, up whose chain `length` is the original getter,
+    // and a shape with no `length` of its own. The unit then checks the shape (which tests the descriptor flag too), that prototype and the epochs.
+    Object* typed_len_proto(uint64_t word, uint8_t kind) const {
+        if (!g_.frame || !g_.frame->ctx) return nullptr;
+        if ((word & uint64_t(JitObjectLayout::kShapeTypeMask)) != uint64_t(JitTypedLayout::kTypedArrayType)) return nullptr;
+        const Shape* sh = reinterpret_cast<const Shape*>(word & ~uint64_t(JitObjectLayout::kShapeTypeMask));
+        if (!sh || sh->find_slot(std::string("length")) >= 0) return nullptr;
+        if (kind > static_cast<uint8_t>(TypedArrayBase::ArrayType::BIGUINT64)) return nullptr;
+        Object* proto = Engine::get_realm_intrinsic_prototype(g_.frame->ctx, TypedArrayBase::array_type_to_string(static_cast<TypedArrayBase::ArrayType>(kind)));
+        for (Object* p = proto; p && p->get_type() == Object::ObjectType::Ordinary; p = p->get_prototype_raw()) {
+            const PropertyDescriptor d = p->get_property_descriptor("length");
+            if (d.is_accessor_descriptor()) {
+                Object* go = d.has_getter() ? d.get_getter() : nullptr;
+                const Function* g = go && go->get_type() == Object::ObjectType::Function ? static_cast<const Function*>(go) : nullptr;
+                return g && g->intrinsic() == 2 ? proto : nullptr;
+            }
+            Shape* ps = p->get_shape();
+            if (d.has_value() || !ps || ps->find_slot(std::string("length")) >= 0) return nullptr;
+        }
+        return nullptr;
+    }
+
     // A shape guard's companion: the facts of the shape (Shape::facts) that are off now, checked by a patched no-op that a change of them turns into a
     // deoptimization. While it holds, the guard says what every object of the shape has (its prototype, no descriptor map, nobody's prototype) as well.
     void shape_facts_guard(uint64_t word) {
@@ -2849,6 +2875,25 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                          (unsigned long long)Object::proto_epoch(), pe.from_descriptor, pe.holder != nullptr, fb.proto_mega);
         }
         if (config().log) std::fprintf(stderr, "[opt] GetNamed pc=%u fb: count=%u mega=%d accessor=%d array_length=%d proto_count=%u\n", pc, fb.count, fb.mega, fb.count ? fb.entries[0].is_accessor : -1, fb.array_length, fb.proto_count);
+        // The `length` of a typed array, of the one shape and element type the site has met: a load of the view's length field, which like the view's data
+        // leaves a loop that runs no script, where the runtime read it was before stood for a call that might. The shape, the prototype and the epochs say
+        // that the chain is as typed_len_proto found it, and CheckTyped that the field is the length.
+        Object* tproto = config().typed_len_node && !own && !array_len && fb.count == 0 && fb.proto_count == 0 && !fb.mega && fb.ta_length && !fb.ta_mixed && fb.ta_word
+            ? typed_len_proto(fb.ta_word, fb.ta_kind) : nullptr;
+        if (tproto) {
+            if (!object_value(value(rcv))) return false;
+            const int32_t tobj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
+            guarded(K::CheckShape, Rep::None, tobj, -1, 0, fb.ta_word);      // (no descriptor map: the guard tests the flag)
+            guarded(K::CheckProto, Rep::None, tobj, -1, 0, reinterpret_cast<uint64_t>(tproto));
+            g_.keep_objs.push_back(tproto);
+            epoch_guard(0, Object::proto_epoch());
+            epoch_guard(1, Object::descriptor_epoch());
+            guarded(K::CheckTyped, Rep::None, tobj, -1, static_cast<uint32_t>(fb.ta_kind));
+            const int32_t tlen = emit(K::TypedLen, Rep::F64, tobj);
+            set(acc(), tlen);
+            if (fused) set(dst, tlen);
+            return true;
+        }
         if (own_desc) {
             if (!object_value(value(rcv))) return false;
             Object* r = fb.own_desc_receiver();
@@ -6203,7 +6248,7 @@ inline void Builder::hoist_invariants() {
                     movable = config().hoist_epochs && !epoch_break && nd.aux < 0x10 && (ek == 0 || ek == 1 || ek == 5);
                     guard = true; cls = 1; break;
                 }
-                case K::TypedData:
+                case K::TypedData: case K::TypedLen:
                     // Only with the check that vouches for the view leaving the loop with it (it comes first, in the same block, and its operand is the same).
                     movable = true;
                     for (int32_t b2 : L.body)
@@ -6270,14 +6315,14 @@ inline void Builder::hoist_invariants() {
                     case K::I32ToF64: case K::U32ToF64: case K::AddF: case K::SubF: case K::MulF: case K::DivF: case K::NegF: case K::AndI: case K::OrI: case K::XorI: case K::ShlI: case K::SarI:
                     case K::ShrI: case K::NotI: break;
                     case K::LoadThis: if (stepping) movable = false; break;
-                    case K::CheckTyped: case K::TypedData: if (!typed_epoch || stepping) movable = false; break;
+                    case K::CheckTyped: case K::TypedData: case K::TypedLen: if (!typed_epoch || stepping) movable = false; break;
                     default: movable = false; break;
                     }
                 }
                 if (nd.op == K::CheckShape && nd.imm2 == 1 && named_store) movable = false;   // (the global object's shape: a loop that can add a global keeps it)
                 if (cond) {
                     switch (nd.op) {
-                    case K::LoadEnv: case K::CheckEnvLayout: case K::EnvHop: case K::RootEnv: case K::CheckObj: case K::CheckTyped: case K::TypedData: break;
+                    case K::LoadEnv: case K::CheckEnvLayout: case K::EnvHop: case K::RootEnv: case K::CheckObj: case K::CheckTyped: case K::TypedData: case K::TypedLen: break;
                     default: movable = false; break;
                     }
                 }
@@ -7704,7 +7749,7 @@ inline void Builder::cse() {
         // that exists is written, an append keeps the array dense) and goes only with what runs script or builds an object another way.
         case K::CheckShape: case K::CheckDense: case K::CheckDenseSt: case K::CheckProto:
         // (A view's type, its buffer and that buffer's storage change only by what detaches or resizes a buffer, and that runs script.)
-        case K::CheckTyped: case K::TypedData:
+        case K::CheckTyped: case K::TypedData: case K::TypedLen:
             return 4;
         case K::LoadReg: case K::LoadAcc: case K::LoadSlot: case K::LoadElem: case K::ArrayLen:
         case K::LoadThis: case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::LoadTyped: case K::LoadProtoPoly: case K::LoadBfly:
@@ -13571,6 +13616,15 @@ inline void Emitter::emit_node(int32_t id) {
         commit_g(id, d);
         return;
     }
+    case K::TypedLen: {
+        const Reg o = use_g(n.a, RAX);
+        const Xmm d = def_x(id, XMM0);
+        // (CheckTyped vouched for the view: a fixed buffer, attached and with its bytes, so its length field is its length.)
+        a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitTypedLayout::length())));
+        a_.cvtsi2sd64(d, RCX);
+        commit_x(id, d);
+        return;
+    }
     case K::LoadTyped: case K::StoreTyped: {
         const bool store = n.op == K::StoreTyped;
         const bool int_val = store && n.imm == 1;           // the value is an int32 (in a general register), not a double
@@ -17507,7 +17561,7 @@ inline bool leaf_graph(const Graph& g, uint8_t& regs) {
             case K::Truthy: case K::TruthyF: case K::NotTdz: case K::StoreReg: case K::StoreAcc: case K::CheckObj: case K::CheckShape: case K::LoadSlot: case K::LoadBfly:
             case K::CheckDense: case K::ToIndex: case K::LoadElem: case K::ArrayLen: case K::LoadThis: case K::NonNegI32: case K::CheckFn: case K::CheckProto:
             case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::LoadProtoPoly: case K::CheckNotNullish: case K::IsFn: case K::IsNum: case K::Trap: case K::CheckBits: case K::CheckKey: case K::MathF: case K::RawF64: case K::TruncKey:
-            case K::IsNullish: case K::LoadTyped: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI: case K::CheckTyped: case K::TypedData: case K::EnvHop: case K::FnEnv: case K::CheckEnvLayout: case K::RootEnv:
+            case K::IsNullish: case K::LoadTyped: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI: case K::CheckTyped: case K::TypedData: case K::TypedLen: case K::EnvHop: case K::FnEnv: case K::CheckEnvLayout: case K::RootEnv:
                 break;
             default:
                 return false;

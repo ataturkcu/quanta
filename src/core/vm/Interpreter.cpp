@@ -1337,7 +1337,11 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
     // A typed array's `length` is an accessor on the prototype chain; while that is still the original getter the length is
     // read straight off the array.
     if (obj->get_type() == Object::ObjectType::TypedArray && name.size() == 6 && name == "length" && typed_length_ok(obj)) {
-        if (fb_slot && rooted && !(fb && fb->ta_length)) fb_slot->ensure().ta_length = true;
+        if (fb_slot && rooted && !(fb && fb->ta_length && !fb->ta_mixed && fb->ta_word == obj->raw_shape_word())) {
+            FeedbackBody& b = fb_slot->ensure();
+            b.ta_length = true;
+            b.note_ta_view(obj->raw_shape_word(), static_cast<uint8_t>(static_cast<TypedArrayBase*>(obj)->get_array_type()));
+        }
         return Value(static_cast<double>(static_cast<TypedArrayBase*>(obj)->length()));
     }
 
@@ -9504,7 +9508,13 @@ QUANTA_HANDLER Value h_GetNamedRest(HANDLER_PARAMS) {
     if (LIKELY(receiver.is_object())) {
         Object* obj = receiver.as_object();
         if (obj->get_type() == Object::ObjectType::TypedArray) {
-            if (f.chunk->feedback[read_u16(code, pc + 4)].read().ta_length && typed_length_ok(obj)) {
+            const FeedbackBody& tfb = f.chunk->feedback[read_u16(code, pc + 4)].read();
+            if (tfb.ta_length && typed_length_ok(obj)) {
+                // (Another view than the one the site noted: the optimizing tier is told, so that it does not build on the first alone.)
+                if (UNLIKELY(tfb.ta_word != obj->raw_shape_word() && !tfb.ta_mixed)) {
+                    FeedbackBody& b = f.chunk->feedback[read_u16(code, pc + 4)].ensure();
+                    b.note_ta_view(obj->raw_shape_word(), static_cast<uint8_t>(static_cast<TypedArrayBase*>(obj)->get_array_type()));
+                }
                 acc = Value(static_cast<double>(static_cast<TypedArrayBase*>(obj)->length()));
                 FUSED_TAIL(6);
             }
