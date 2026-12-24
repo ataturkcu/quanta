@@ -357,6 +357,7 @@ struct Graph {
         const void* chain_head = nullptr;       // Object::chain_memo_addresses: proto_chain_has_no_indices()'s memo
         const void* chain_epoch = nullptr;
         const void* chain_answer = nullptr;
+        const void* mega_table = nullptr;       // the JS thread's shared read cache (VM::g_mega), for a megamorphic read's probe in place
         Heap::JitAlloc alloc;                   // the JS thread's allocation words (Heap::jit_alloc_base)
     } tv;
     uint32_t max_helper_calls = 0;              // config().max_helper_calls (a thunk's build changes it for its own compile)
@@ -567,6 +568,7 @@ struct Config {
     bool chain_layout = true;          // QUANTA_OPT_CHAIN_LAYOUT: a jump's one-predecessor target is laid out after it
     bool array_ctor = true;            // QUANTA_OPT_ARRAY_CTOR: `new Array()` as `[]`
     bool stale_units = true;           // QUANTA_OPT_STALE_UNITS: a unit built before a lesson it fails on is built again
+    bool mega_inline = true;           // QUANTA_OPT_MEGA_INLINE: a megamorphic named read probes the shared cache in place
     bool phi_hints = true;             // QUANTA_OPT_PHI_HINTS: a phi and its inputs prefer one register
     bool coalesce_bits = true;
     bool share_phi_slots = true;
@@ -868,6 +870,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DESC_KNOWN_OWN")) c.desc_known_own = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COALESCE_ADD")) c.coalesce_add = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PHI_HINTS")) c.phi_hints = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_MEGA_INLINE")) c.mega_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_STALE_UNITS")) c.stale_units = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ARRAY_CTOR")) c.array_ctor = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_CHAIN_LAYOUT")) c.chain_layout = std::atoi(e) != 0;
@@ -13757,6 +13760,76 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.bind(slow);
             }
         }
+        if (n.aux == kRtGetNamed && n.a >= 0 && !fast_done && config().mega_inline && config().mega_front && g_.tv.mega_table && g_.tv.sweep_gen) {
+            // A megamorphic named read: the shared cache's own-slot entry (what helper_rt_getnamed_mega finds there, VM::mega_probe_quick) probed here, with no call.
+            // The same questions: an ordinary object with no descriptor of its own, the entry for its shape, this name and its prototype, from this sweep, of
+            // an own slot that the object has. Anything else is the helper's, which asks the site's entries and the rest.
+            const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(n.imm);
+            const FeedbackBody* fb = d->slot->peek();
+            if (fb && (fb->mega || fb->proto_mega) && d->name) {
+                using ME = VM::MegaEntry;
+                static_assert(sizeof(ME) == 56, "the probe scales the index by 56");
+                Label& slow = new_label();
+                fast_done = &new_label();
+                const Reg v = use_g(n.a, RAX);
+                a_.mov(RCX, v);
+                a_.shr_imm(RCX, 48);
+                a_.cmp32_imm(RCX, 0x7FF7);
+                a_.jcc(CC_NE, slow);
+                a_.mov(RCX, v);
+                a_.shl_imm(RCX, 16);
+                a_.shr_imm(RCX, 16);                                       // the object
+                a_.test8_mem_imm(mem(RCX, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
+                a_.jcc(CC_NE, slow);
+                a_.mov_load(R11, mem(RCX, static_cast<int32_t>(JitObjectLayout::shape())));
+                a_.mov(RAX, R11);
+                a_.and32_imm(RAX, 0x1F);                                   // (an ordinary object: no type bits)
+                a_.jcc(CC_NE, slow);
+                a_.test(R11, R11);
+                a_.jcc(CC_E, slow);
+                // mega_hash(shape, name, proto): (shape >> 5) * K1 + (name >> 4) * K2 + (proto >> 5) * K3, its bits 40 and up, masked.
+                a_.mov_load(RDX, mem(RCX, static_cast<int32_t>(JitObjectLayout::proto())));
+                a_.shr_imm(RDX, 5);                                        // (the word's flags are below bit 5)
+                a_.mov_imm64(RAX, 0x165667B19E3779F9ull);
+                a_.imul64(RDX, RAX);
+                a_.shr_imm(R11, 5);
+                a_.mov_imm64(RAX, 0x9E3779B97F4A7C15ull);
+                a_.imul64(R11, RAX);
+                a_.add(RDX, R11);
+                a_.mov_imm64(RAX, (reinterpret_cast<uint64_t>(d->name) >> 4) * 0xC2B2AE3D27D4EB4Full);
+                a_.add(RDX, RAX);
+                a_.shr_imm(RDX, 40);
+                a_.and32_imm(RDX, static_cast<int32_t>(VM::kMegaEntries - 1));
+                a_.lea(RAX, mem_idx(RDX, RDX, 2, 0));                      // x3
+                a_.lea(RAX, mem_idx(RDX, RAX, 2, 0));                      // x7
+                a_.shl_imm(RAX, 3);                                        // x56
+                a_.mov_imm64(R11, reinterpret_cast<uint64_t>(g_.tv.mega_table));
+                a_.add(R11, RAX);                                          // the entry
+                a_.mov_load(RAX, mem(RCX, static_cast<int32_t>(JitObjectLayout::shape())));
+                a_.cmp_load(RAX, mem(R11, static_cast<int32_t>(offsetof(ME, shape))));
+                a_.jcc(CC_NE, slow);
+                a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(d->name));
+                a_.cmp_load(RAX, mem(R11, static_cast<int32_t>(offsetof(ME, name))));
+                a_.jcc(CC_NE, slow);
+                a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.sweep_gen));
+                a_.mov_load(RAX, mem(RAX, 0));
+                a_.cmp_load(RAX, mem(R11, static_cast<int32_t>(offsetof(ME, generation))));
+                a_.jcc(CC_NE, slow);
+                a_.cmp8_mem_imm(mem(R11, static_cast<int32_t>(offsetof(ME, kind))), static_cast<uint8_t>(ME::Own));
+                a_.jcc(CC_NE, slow);
+                a_.mov_load32(RDX, mem(R11, static_cast<int32_t>(offsetof(ME, slot))));
+                a_.mov_load(RCX, mem(RCX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                a_.test(RCX, RCX);
+                a_.jcc(CC_E, slow);
+                a_.mov_load32(RAX, mem(RCX, -static_cast<int32_t>(sizeof(Value))));      // the core's capacity word
+                a_.and32_imm(RAX, 0x0FFFFFFF);
+                a_.cmp(RAX, RDX);
+                a_.jcc(CC_BE, slow);
+                a_.mov_load(RAX, mem_idx(RCX, RDX, 8, 0));
+                a_.jmp(*fast_done);
+                a_.bind(slow);
+            }
+        }
         if (n.aux == kRtToPropKey && n.a >= 0) {
             // Already a key (a string, or for ToPropertyKey a number): itself, with no call.
             const bool strict = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(n.imm)->t_type != 0;
@@ -17487,6 +17560,7 @@ inline void Graph::capture_thread() {
     tv.heap_active = Heap::active_addr();
     String::jit_single_cells(tv.char_owner, tv.char_cells, tv.unit_owner, tv.unit_cells);
     Object::chain_memo_addresses(tv.chain_head, tv.chain_epoch, tv.chain_answer);
+    tv.mega_table = &VM::g_mega[0];
     Heap::jit_alloc_base(tv.alloc);
     max_helper_calls = config().max_helper_calls;
     unit_callee = chunk && chunk->unit_callee;
