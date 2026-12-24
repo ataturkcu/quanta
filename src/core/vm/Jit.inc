@@ -3640,6 +3640,9 @@ int opt_osr(Frame& f, uint32_t target, const Value& acc) {
     if (ui < 0) {
         if (refused.count({&chunk, target})) return 0;
         init_once();
+        // A compile of this entry still running on the compile thread: the interpreter goes on (asked before a unit is made to take the result: making
+        // one allocates, and a hot loop or function asks again at every back edge or call until the compile is done).
+        if (!opt::g_pending_compiles.empty() && opt::compile_running(chunk, target, false)) { opt::g_compile_pending = true; return 0; }
         JitCode::OptUnit made;
         bool compiled;
         // A compile of this entry on the compile thread: taken when it is done, and the interpreter goes on until then.
@@ -5054,6 +5057,7 @@ inline bool native_thunk_rebuild(Frame& caller, NativeThunk& t, Function* fn, co
 // The compile of a thunk's unit that the compile thread was given, taken if it is done (with the call now made as the peek a build started again would need).
 inline void native_thunk_poll(Frame& caller, NativeThunk& t, const Value& this_value, const Value* argv, uint32_t argc) {
     BytecodeChunk& ch = *t.chunk;
+    if (opt::compile_running(ch, 0, true)) return;     // (still building: nothing to set up a take for)
     Value bank[2 + opt::kCallFnMaxArgs];
     bank[0] = Value(t.build_fn);
     bank[1] = this_value;

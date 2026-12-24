@@ -17551,6 +17551,7 @@ struct CompileJob {
     std::atomic<int>* inflight = nullptr;
     std::chrono::steady_clock::time_point t0;
     double back_ms = 0;
+    bool dispose = false;               // installed: queued only to be freed on the compile thread (compile_dispose)
     CompileJob() = default;
     CompileJob(const CompileJob&) = delete;
     CompileJob& operator=(const CompileJob&) = delete;
@@ -17863,7 +17864,13 @@ inline void* compile_thread_main(void*) {
             j = Q.q.front();
             Q.q.pop_front();
             Q.running = 1;
-            j->state.store(1, std::memory_order_relaxed);
+            if (!j->dispose) j->state.store(1, std::memory_order_relaxed);
+        }
+        if (j->dispose) {
+            delete j;
+            { std::lock_guard<std::mutex> lk(Q.m); Q.running = 0; }
+            Q.done.notify_all();
+            continue;
         }
         compile_back(*j);
         j->b.reset();       // (what only the passes needed)
@@ -17955,6 +17962,26 @@ inline bool compile_submit(const BytecodeChunk& chunk, uint32_t pc, const Frame*
     return true;
 }
 
+// Whether the compile of (chunk, pc) is queued or running on the compile thread (one that is done is compile_poll's to take).
+inline bool compile_running(const BytecodeChunk& chunk, uint32_t pc, bool native) {
+    auto it = g_pending_compiles.find({&chunk, pc, native});
+    return it != g_pending_compiles.end() && it->second->state.load(std::memory_order_acquire) != 2;
+}
+
+// An installed job's graph, emitter and buffers are freed on the compile thread, which made most of them: freeing them here took the JS thread as long as a
+// small build. What only this thread may touch goes first (the root that keeps the graph's values alive is unregistered here).
+inline void compile_dispose(std::unique_ptr<CompileJob> jp) {
+    jp->root.reset();
+    jp->held.clear();
+    jp->dispose = true;
+    CompileQueue& Q = compile_queue();
+    {
+        std::lock_guard<std::mutex> lk(Q.m);
+        Q.q.push_back(jp.release());
+    }
+    Q.work.notify_one();
+}
+
 // The compile of (chunk, pc) handed over earlier: -1 none, 0 still running (g_compile_pending), 1 made into `unit`, 2 refused, 3 started again (a call site that needs
 // a step is left out: g_compile_pending).
 inline int compile_poll(const BytecodeChunk& chunk, uint32_t pc, bool native, const Frame* peek, JitCode::OptUnit& unit, const Emitter::NativeInfo* native_info = nullptr) {
@@ -17979,6 +18006,7 @@ inline int compile_poll(const BytecodeChunk& chunk, uint32_t pc, bool native, co
     if (j.result != CompileJob::kOk) { compile_refused(j); return 2; }
     if (!compile_install(j, *j.made)) return 2;
     unit = std::move(*j.made);
+    compile_dispose(std::move(jp));
     return 1;
 }
 #endif
