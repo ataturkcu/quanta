@@ -582,6 +582,8 @@ struct Config {
     bool thunk_apply = true;         // a native thunk inlines a callee that passes its arguments on (`f.apply(this, arguments)`) (QUANTA_OPT_THUNK_APPLY)
     bool fuse_concat = true;         // `x + y + z` of primitives joined at once, with no string made for x + y (QUANTA_OPT_FUSE_CONCAT)
     bool inline_typed_length = true; // `ta.length` of a typed array the site has answered for is read inline (QUANTA_OPT_INLINE_TYPED_LENGTH)
+    bool held_proto_desc = true;     // a value read off a prototype's descriptor map (every builtin method) kept by a cell that looks at that one property again when the
+                                     // descriptor epoch moves, not by the epoch itself, which any defineProperty or delete in the program moves (QUANTA_OPT_HELD_PROTO_DESC)
     bool typed_len_node = true;      // ... and as a node of its own (K::TypedLen) when the site has met one shape and element type of view (QUANTA_OPT_TYPED_LEN)
     bool elem_nonneg = true;        // the same for an array element read's index (QUANTA_OPT_ELEM_NONNEG)      // an integer product asks its factors' signs (for -0) only when it is zero, on the cold side (QUANTA_OPT_LAZY_MUL_ZERO)
     bool typed_nonneg = true;       // a typed array index read only as one is not sign-checked (the access's own compare does it) (QUANTA_OPT_TYPED_NONNEG)
@@ -885,6 +887,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_LAZY_MUL_ZERO")) c.lazy_mul_zero = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPED_LENGTH")) c.inline_typed_length = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TYPED_LEN")) c.typed_len_node = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_HELD_PROTO_DESC")) c.held_proto_desc = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_FUSE_CONCAT")) c.fuse_concat = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_APPLY")) c.thunk_apply = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MIXED_POLY")) c.mixed_poly = std::atoi(e) != 0;
@@ -991,13 +994,45 @@ inline void config_init() {
 // A property of one object that a unit reads as a constant (a method of String.prototype, of a builtin namespace) is the unit's while the descriptor epoch stands. The epoch moves for any object's new descriptor, anywhere, so when it
 // has moved the property itself is looked at: the same function still there means the unit goes on (and the cell takes the new epoch). Cells live as long as
 // the thread: a unit that is dropped leaves its few words behind.
-struct HeldPropertyGuard { uint64_t epoch; Object* holder; const std::string* key; uint64_t bits; };
+//
+// A cell of the second kind (typed_length) stands for a typed array's `length` read from its length field: the prototype `holder` (the realm's own for the
+// element type) and the chain above it reach the original getter. It watches the prototype epoch as well, and when either has moved the chain is walked again.
+struct HeldPropertyGuard { uint64_t epoch; Object* holder; const std::string* key; uint64_t bits; bool typed_length = false; uint64_t proto_epoch = 0; };
+inline std::deque<HeldPropertyGuard>& held_property_cells() { static thread_local std::deque<HeldPropertyGuard> cells; return cells; }
 inline HeldPropertyGuard* make_held_property_guard(uint64_t epoch, Object* holder, const std::string* key, const Value& value) {
-    static thread_local std::deque<HeldPropertyGuard> cells;
+    auto& cells = held_property_cells();
     cells.push_back({epoch, holder, key, std::bit_cast<uint64_t>(value)});
     return &cells.back();
 }
+// Whether `length` up the chain from `proto` (an ordinary prototype) is the original typed-array getter, with nothing in the way (Interpreter.cpp, typed_length_ok).
+inline bool typed_length_chain_ok(Object* proto) {
+    for (Object* p = proto; p && p->get_type() == Object::ObjectType::Ordinary; p = p->get_prototype_raw()) {
+        const PropertyDescriptor d = p->get_property_descriptor("length");
+        if (d.is_accessor_descriptor()) {
+            Object* go = d.has_getter() ? d.get_getter() : nullptr;
+            const Function* g = go && go->get_type() == Object::ObjectType::Function ? static_cast<const Function*>(go) : nullptr;
+            return g && g->intrinsic() == 2;
+        }
+        Shape* ps = p->get_shape();
+        if (d.has_value() || !ps || ps->find_slot(std::string("length")) >= 0) return false;
+    }
+    return false;
+}
+inline HeldPropertyGuard* make_typed_length_guard(Object* proto) {
+    auto& cells = held_property_cells();
+    HeldPropertyGuard g{Object::descriptor_epoch(), proto, nullptr, 0};
+    g.typed_length = true;
+    g.proto_epoch = Object::proto_epoch();
+    cells.push_back(g);
+    return &cells.back();
+}
 inline QUANTA_JIT_ABI uint64_t helper_held_property(HeldPropertyGuard* guard) noexcept {
+    if (guard->typed_length) {
+        if (!typed_length_chain_ok(guard->holder)) return 0;
+        guard->epoch = Object::descriptor_epoch();
+        guard->proto_epoch = Object::proto_epoch();
+        return 1;
+    }
     // Marked as held again, as the interpreter's cache marks it: only a marked value moves the epoch when it is assigned, and one assigned since it was
     // first held is not to be held at all.
     if (!guard->holder->note_descriptor_value_cached(*guard->key)) return 0;
@@ -1325,6 +1360,12 @@ private:
     // The prototype through which a view of shape `word` and element type `kind` answers `length` from its length field (Interpreter.cpp, typed_length_ok,
     // for a view the builder knows only by its shape word), or null: the realm's own prototype for the kind, up whose chain `length` is the original getter,
     // and a shape with no `length` of its own. The unit then checks the shape (which tests the descriptor flag too), that prototype and the epochs.
+    // The value `holder` keeps for `key` in its descriptor map, which a prototype read answers with as a constant (inh->from_descriptor and the like): held by
+    // a cell (kind 2) where that is on, by the descriptor epoch where not.
+    void desc_value_guard(uint64_t epoch, Object* holder, const std::string* key, const Value& v) {
+        if (config().held_proto_desc && holder && key) epoch_guard(2, reinterpret_cast<uint64_t>(make_held_property_guard(epoch, holder, key, v)));
+        else epoch_guard(1, epoch);
+    }
     Object* typed_len_proto(uint64_t word, uint8_t kind) const {
         if (!g_.frame || !g_.frame->ctx) return nullptr;
         if ((word & uint64_t(JitObjectLayout::kShapeTypeMask)) != uint64_t(JitTypedLayout::kTypedArrayType)) return nullptr;
@@ -1332,17 +1373,7 @@ private:
         if (!sh || sh->find_slot(std::string("length")) >= 0) return nullptr;
         if (kind > static_cast<uint8_t>(TypedArrayBase::ArrayType::BIGUINT64)) return nullptr;
         Object* proto = Engine::get_realm_intrinsic_prototype(g_.frame->ctx, TypedArrayBase::array_type_to_string(static_cast<TypedArrayBase::ArrayType>(kind)));
-        for (Object* p = proto; p && p->get_type() == Object::ObjectType::Ordinary; p = p->get_prototype_raw()) {
-            const PropertyDescriptor d = p->get_property_descriptor("length");
-            if (d.is_accessor_descriptor()) {
-                Object* go = d.has_getter() ? d.get_getter() : nullptr;
-                const Function* g = go && go->get_type() == Object::ObjectType::Function ? static_cast<const Function*>(go) : nullptr;
-                return g && g->intrinsic() == 2 ? proto : nullptr;
-            }
-            Shape* ps = p->get_shape();
-            if (d.has_value() || !ps || ps->find_slot(std::string("length")) >= 0) return nullptr;
-        }
-        return nullptr;
+        return proto && typed_length_chain_ok(proto) ? proto : nullptr;
     }
 
     // A shape guard's companion: the facts of the shape (Shape::facts) that are off now, checked by a patched no-op that a change of them turns into a
@@ -1994,7 +2025,7 @@ inline bool Builder::runtime_op(const Insn& in) {
             epoch_guard(0, inh->proto_epoch);
             int32_t v;
             if (inh->from_descriptor) {
-                epoch_guard(1, inh->desc_epoch);
+                desc_value_guard(inh->desc_epoch, inh->holder, &nr.key, inh->cached_value);
                 v = const_of(inh->cached_value);
             } else if (const Value* hv = config().const_method ? held_method(inh->holder, inh->slot_index) : nullptr) {
                 v = const_of(*hv);
@@ -2805,9 +2836,14 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             const bool fnrecv = (pp.word[0] & FeedbackBody::Entry::kTypeBits) == static_cast<uint64_t>(Object::ObjectType::Function);
             const int32_t pobj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)), -1, fnrecv ? 3 : 0);
             epoch_guard(0, Object::proto_epoch());
-            bool any_desc = false;
-            for (uint8_t k = 0; k < pp.n; k++) any_desc |= pp.kind[k] == 1;
-            if (any_desc) epoch_guard(1, Object::descriptor_epoch());
+            if (config().held_proto_desc) {
+                for (uint8_t k = 0; k < pp.n; k++)
+                    if (pp.kind[k] == 1) desc_value_guard(fb.proto_entries[k].desc_epoch, fb.proto_entries[k].holder, F().chunk->names[u16(pc + 2)], fb.proto_entries[k].cached_value);
+            } else {
+                bool any_desc = false;
+                for (uint8_t k = 0; k < pp.n; k++) any_desc |= pp.kind[k] == 1;
+                if (any_desc) epoch_guard(1, Object::descriptor_epoch());
+            }
             // Receivers of one shape whose prototypes differ (instances of a class hierarchy built alike): the shape is checked once, as a guard of its own that the
             // callees' reads of the receiver share, and the cases tell the prototypes apart.
             pp.same_shape = config().proto_poly_shape;
@@ -2857,9 +2893,15 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                 mp.n = k;
                 const int32_t pobj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)), -1, fnrecv0 ? 3 : 0);
                 epoch_guard(0, Object::proto_epoch());
-                bool any_desc = false;
-                for (uint8_t i = 0; i < mp.n; i++) any_desc |= mp.kind[i] == 1;
-                if (any_desc) epoch_guard(1, Object::descriptor_epoch());
+                if (config().held_proto_desc) {
+                    for (uint8_t i = 0; i < fb.proto_count; i++)
+                        if (mp.kind[fb.count + i] == 1)
+                            desc_value_guard(fb.proto_entries[i].desc_epoch, fb.proto_entries[i].holder, F().chunk->names[u16(pc + 2)], fb.proto_entries[i].cached_value);
+                } else {
+                    bool any_desc = false;
+                    for (uint8_t i = 0; i < mp.n; i++) any_desc |= mp.kind[i] == 1;
+                    if (any_desc) epoch_guard(1, Object::descriptor_epoch());
+                }
                 if (config().shape_facts) for (uint8_t i = 0; i < mp.n; i++) shape_facts_guard(mp.word[i]);
                 g_.proto_polys.push_back(mp);
                 const int32_t pv = guarded(K::LoadProtoPoly, Rep::Tagged, pobj, -1, static_cast<uint32_t>(g_.proto_polys.size() - 1));
@@ -2886,8 +2928,8 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             guarded(K::CheckShape, Rep::None, tobj, -1, 0, fb.ta_word);      // (no descriptor map: the guard tests the flag)
             guarded(K::CheckProto, Rep::None, tobj, -1, 0, reinterpret_cast<uint64_t>(tproto));
             g_.keep_objs.push_back(tproto);
-            epoch_guard(0, Object::proto_epoch());
-            epoch_guard(1, Object::descriptor_epoch());
+            // (Not the global epochs themselves, which a program that keeps defining things moves all the time: a cell that walks the chain again when they move.)
+            epoch_guard(2, reinterpret_cast<uint64_t>(make_typed_length_guard(tproto)));
             guarded(K::CheckTyped, Rep::None, tobj, -1, static_cast<uint32_t>(fb.ta_kind));
             const int32_t tlen = emit(K::TypedLen, Rep::F64, tobj);
             set(acc(), tlen);
@@ -2999,7 +3041,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             guarded(K::CheckProto, Rep::None, obj, -1, 0, reinterpret_cast<uint64_t>(inh->prototype));
             epoch_guard(0, inh->proto_epoch);
             if (inh->from_descriptor) {
-                epoch_guard(1, inh->desc_epoch);
+                desc_value_guard(inh->desc_epoch, inh->holder, F().chunk->names[u16(pc + 2)], inh->cached_value);
                 v = const_of(inh->cached_value);
             } else if (const Value* hv = config().const_method ? held_method(inh->holder, inh->slot_index) : nullptr) {
                 v = const_of(*hv);
@@ -6245,7 +6287,7 @@ inline void Builder::hoist_invariants() {
                 case K::CheckEpoch: {
                     // (the prototype and descriptor epochs, and a shape's facts; not the others, which other stores move)
                     const uint32_t ek = nd.aux & 0xF;
-                    movable = config().hoist_epochs && !epoch_break && nd.aux < 0x10 && (ek == 0 || ek == 1 || ek == 5);
+                    movable = config().hoist_epochs && !epoch_break && nd.aux < 0x10 && (ek == 0 || ek == 1 || ek == 2 || ek == 5);
                     guard = true; cls = 1; break;
                 }
                 case K::TypedData: case K::TypedLen:
@@ -16287,6 +16329,14 @@ inline void Emitter::emit_node(int32_t id) {
             a_.mov_load(RDX, mem(RDX));
             a_.cmp(RCX, RDX);
             a_.jcc(CC_NE, moved);
+            if (guard->typed_length) {
+                a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(g_.tv.proto_epoch));
+                a_.mov_load(RCX, mem(RCX));
+                a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(&guard->proto_epoch));
+                a_.mov_load(RDX, mem(RDX));
+                a_.cmp(RCX, RDX);
+                a_.jcc(CC_NE, moved);
+            }
             a_.bind(back);
             Label* out = &dl;
             cold_.push_back([this, guard, out, &moved, &back]() {
