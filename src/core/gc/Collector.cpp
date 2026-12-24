@@ -1808,6 +1808,7 @@ void run_minor_collection() {
         const size_t live_after = Heap::update_allocation_candidates_after_minor();
         g_occupied_after_minor = live_after;
         Heap::reset_dirty_blocks();
+        Heap::note_minor_marked(v.marked_cells);
         Heap::retune_budget(live_after, g_scanned_words * sizeof(uint64_t));
         v.release_excess_capacity();
     }

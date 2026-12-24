@@ -162,6 +162,9 @@ constexpr size_t kGcBudgetFloor = 24 * 1024 * 1024;
 constexpr size_t kGcBudgetCap = 24 * 1024 * 1024;
 constexpr size_t kLiveShareDivisor = 8;
 thread_local size_t g_gc_budget = kGcBudgetFloor;
+constexpr size_t kMinorTarget = 100000;
+constexpr size_t kMinorBudgetMin = 8 * 1024 * 1024;
+thread_local size_t g_minor_cap = kGcBudgetCap;      // (Heap::note_minor_marked)
 
 size_t gc_budget() { return g_gc_budget; }
 
@@ -212,7 +215,28 @@ void Heap::retune_budget(size_t live_bytes, size_t root_scan_bytes) {
     if (want < root_scan_bytes) want = root_scan_bytes;
     if (want < floor) want = floor;
     if (want > cap) want = cap;
+    if (want > g_minor_cap) want = g_minor_cap;
     g_gc_budget = want;
+}
+
+// A minor's pause is marking what is young and still alive. A program that keeps most of what it makes (a growing tree: Splay) marked 300 thousand cells
+// in each minor at 24 MB, eight milliseconds of pause every time, and marks the same cells in all whether they come in one minor or in three: for such a
+// program the next minor comes after as much as makes about kMinorTarget of them, not before kMinorBudgetMin. A program whose young cells mostly die
+// (EarleyBoyer marks 20 thousand a minor, code_beautiful 74 thousand) is never near it and keeps the full budget, whose fixed cost per minor (the
+// roots) it would otherwise pay more often. QUANTA_GC_MINOR_TARGET=n sets the target, 0 turns this off.
+void Heap::note_minor_marked(size_t marked_cells) {
+    static const size_t target = [] {
+        if (const char* e = std::getenv("QUANTA_GC_MINOR_TARGET")) return static_cast<size_t>(std::atoll(e));
+        return kMinorTarget;
+    }();
+    if (target == 0) return;
+    const size_t budget = g_gc_budget ? g_gc_budget : kGcBudgetFloor;
+    // (the rate is per byte of the budget this minor ran after; a high rate asks for a shorter budget, a low one gives the full one back)
+    const double per_byte = static_cast<double>(marked_cells) / static_cast<double>(budget);
+    size_t next = per_byte > 0 ? static_cast<size_t>(static_cast<double>(target) / per_byte) : kGcBudgetCap;
+    if (next < kMinorBudgetMin) next = kMinorBudgetMin;
+    if (next > kGcBudgetCap) next = kGcBudgetCap;
+    g_minor_cap = next;
 }
 
 void Heap::note_bytes_since_major(size_t bytes) { bytes_since_major_ += bytes; }

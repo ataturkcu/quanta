@@ -320,6 +320,8 @@ public:
     // set it marked and the roots it had to scan, which are budgeted for
     // differently (see the definition).
     static void retune_budget(size_t live_bytes, size_t root_scan_bytes);
+    // What the last minor collection marked (the young cells still alive): see the cap it sets on the next budget in Heap.cpp.
+    static void note_minor_marked(size_t marked_cells);
     // Explicit-free path for `delete` (unique_ptr interop). Static: the
     // owning heap is recovered from the memory itself, so a cell created in
     // one realm and deleted while another realm's heap is active stays safe.
