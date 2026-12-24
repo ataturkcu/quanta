@@ -3473,6 +3473,13 @@ bool RegExp::is_valid_unicode_pattern(const std::string& pattern, const std::str
     // Delegate to the real compilation pipeline so literal validation and
     // RegExp-constructor validation can never disagree. JIT is skipped: the probe
     // never matches anything.
+    // A literal the parser has seen before (a script evaluated again, a function body parsed once lazily and once for real): valid again, with no
+    // compile. Only the answers that were yes are kept; a no carries its message, which the next ask builds again.
+    static thread_local std::unordered_set<std::string> valid;
+    std::string key = pattern;
+    key.push_back('\0');
+    key += flags;
+    if (valid.count(key) || g_regex_cache.count(key)) return true;
     g_regexp_validation_only = true;
     bool ok = true;
     try {
@@ -3484,6 +3491,10 @@ bool RegExp::is_valid_unicode_pattern(const std::string& pattern, const std::str
         ok = false;
     }
     g_regexp_validation_only = false;
+    if (ok) {
+        if (valid.size() >= 4096) valid.clear();
+        valid.insert(std::move(key));
+    }
     return ok;
 }
 
