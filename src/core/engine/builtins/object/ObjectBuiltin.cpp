@@ -1993,6 +1993,9 @@ void register_object_builtins(Context& ctx) {
     // argument coercion and throwing, never stored.
     proto_valueOf_fn->mark_native_context_safe();
 
+    // (Their intrinsic numbers let the interpreter know a plain object's conversion to a primitive without calling them: see binary_slow.)
+    proto_toString_fn->set_intrinsic(5);
+    proto_valueOf_fn->set_intrinsic(6);
     object_prototype->set_property("toString", Value(proto_toString_fn.release()), PropertyAttributes::BuiltinFunction);
     object_prototype->set_property("valueOf", Value(proto_valueOf_fn.release()), PropertyAttributes::BuiltinFunction);
     object_prototype->set_property("hasOwnProperty", Value(proto_hasOwnProperty_fn.release()), PropertyAttributes::BuiltinFunction);

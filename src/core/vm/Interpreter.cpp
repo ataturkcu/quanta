@@ -438,7 +438,110 @@ inline bool add_strings_fast(const Value& l, const Value& r, Value& out) {
 }
 
 // Routes through the shared apply_operator so VM and tree-walker semantics can't drift.
+// A plain object's ToPrimitive for the number and default hints, where the realm's own Object.prototype.valueOf and toString answer it with no
+// @@toPrimitive and no @@toStringTag on the way: "[object Object]", with no lookup by name and no call (Box2D compares objects with `<` in its broad
+// phase, and each such compare cost some twelve thousand instructions). Learned per (shape, prototype) by looking at the chain's own properties, which
+// runs nothing, and then only checked: the same shape (the object's own keys) and prototype, no sweep since (the pointers it keeps), the prototype epoch
+// (a key added to or removed from a prototype, a prototype changed or a method in a prototype's slot written over) and the descriptor epoch (an accessor
+// anywhere) as they were, and the two methods' values where they were found still the intrinsics. Anything else is the general path's.
+struct DefaultPrimMemo {
+    Shape* shape = nullptr;
+    Object* proto = nullptr;
+    uint64_t gen = ~0ull, pepoch = 0, depoch = 0;
+    bool ok = false;
+    const Value* vo_slot = nullptr;              // where valueOf was found: a shape slot or a descriptor
+    const PropertyDescriptor* vo_desc = nullptr;
+    const Value* ts_slot = nullptr;
+    const PropertyDescriptor* ts_desc = nullptr;
+    uint64_t vo_bits = 0, ts_bits = 0;
+};
+constexpr size_t kPrimMemo = 64;
+constinit thread_local DefaultPrimMemo g_prim_memo[kPrimMemo];
+const bool g_prim_memo_on = [] { const char* e = std::getenv("QUANTA_PRIM_MEMO"); return !(e && e[0] == '0'); }();
+constexpr uint8_t kIntrinsicObjectToString = 5, kIntrinsicObjectValueOf = 6;
+
+inline uint64_t prim_memo_read(const Value* slot, const PropertyDescriptor* desc) {
+    return std::bit_cast<uint64_t>(slot ? *slot : desc->get_value());
+}
+
+[[gnu::noinline]] bool prim_memo_learn(Object* o, DefaultPrimMemo& m) {
+    m.ok = false;
+    Symbol* tp = Symbol::get_well_known(Symbol::TO_PRIMITIVE);
+    Symbol* tag = Symbol::get_well_known(Symbol::TO_STRING_TAG);
+    if (!tp || !tag) return false;
+    const std::string tp_key = tp->to_property_key(), tag_key = tag->to_property_key();
+    static const std::string kValueOf = "valueOf", kToString = "toString";
+    bool have_vo = false, have_ts = false;
+    int depth = 0;
+    for (Object* p = o; p; p = p->get_prototype_raw()) {
+        if (++depth > 16 || p->get_type() != Object::ObjectType::Ordinary) return false;
+        auto own = [&](const std::string& key, const Value*& slot, const PropertyDescriptor*& desc) -> int {   // 0 absent, 1 data, -1 anything else
+            slot = nullptr;
+            desc = nullptr;
+            if (const PropertyDescriptor* pd = p->find_descriptor_override(key)) {
+                if (!pd->is_data_descriptor()) return -1;
+                desc = pd;
+                return 1;
+            }
+            if (const Value* v = p->find_slot_value(key)) { slot = v; return 1; }
+            return 0;
+        };
+        const Value* sv;
+        const PropertyDescriptor* sd;
+        if (own(tp_key, sv, sd) != 0 || own(tag_key, sv, sd) != 0) return false;
+        if (!have_vo) {
+            const int r = own(kValueOf, sv, sd);
+            if (r < 0) return false;
+            if (r) { have_vo = true; m.vo_slot = sv; m.vo_desc = sd; }
+        }
+        if (!have_ts) {
+            const int r = own(kToString, sv, sd);
+            if (r < 0) return false;
+            if (r) { have_ts = true; m.ts_slot = sv; m.ts_desc = sd; }
+        }
+    }
+    if (!have_vo || !have_ts) return false;
+    const Value vo = std::bit_cast<Value>(prim_memo_read(m.vo_slot, m.vo_desc)), ts = std::bit_cast<Value>(prim_memo_read(m.ts_slot, m.ts_desc));
+    if (!vo.is_function() || vo.as_function()->intrinsic() != kIntrinsicObjectValueOf) return false;
+    if (!ts.is_function() || ts.as_function()->intrinsic() != kIntrinsicObjectToString) return false;
+    m.vo_bits = std::bit_cast<uint64_t>(vo);
+    m.ts_bits = std::bit_cast<uint64_t>(ts);
+    m.ok = true;
+    return true;
+}
+
+inline bool default_primitive_quick(const Value& v, Value& out) {
+    if (!g_prim_memo_on || !v.is_object()) return false;
+    Object* o = v.as_object();
+    if (o->get_type() != Object::ObjectType::Ordinary || o->has_any_descriptor_override()) return false;
+    Shape* sh = o->get_shape();
+    if (!sh) return false;
+    Object* proto = o->get_prototype_raw();
+    DefaultPrimMemo& m = g_prim_memo[static_cast<size_t>(((reinterpret_cast<uintptr_t>(sh) >> 5) * 0x9E3779B97F4A7C15ull + (reinterpret_cast<uintptr_t>(proto) >> 5) * 0x165667B19E3779F9ull) >> 40) & (kPrimMemo - 1)];
+    const uint64_t gen = Collector::sweep_generation(), pe = Object::proto_epoch(), de = Object::descriptor_epoch();
+    if (m.shape != sh || m.proto != proto || m.gen != gen || m.pepoch != pe || m.depoch != de) {
+        m.shape = sh;
+        m.proto = proto;
+        m.gen = gen;
+        m.pepoch = pe;
+        m.depoch = de;
+        prim_memo_learn(o, m);
+    }
+    if (!m.ok || prim_memo_read(m.vo_slot, m.vo_desc) != m.vo_bits || prim_memo_read(m.ts_slot, m.ts_desc) != m.ts_bits) return false;
+    String* s = String::make_flat_ascii("[object Object]", 15);
+    if (!s) return false;
+    out = Value(s);
+    return true;
+}
+
 inline Value binary_slow(Context& ctx, BinOp op, const Value& l, const Value& r) {
+    // (An operation that takes the primitive of each object it is given: an object both sides of whose conversion the memo answers is its string.)
+    const bool converts = (op >= BinOp::ADD && op <= BinOp::EXPONENT) || (op >= BinOp::LESS_THAN && op <= BinOp::GREATER_EQUAL) ||
+                          (op >= BinOp::BITWISE_AND && op <= BinOp::UNSIGNED_RIGHT_SHIFT);
+    if (converts && (l.is_object() || r.is_object())) {
+        Value lp = l, rp = r;
+        if ((!l.is_object() || default_primitive_quick(l, lp)) && (!r.is_object() || default_primitive_quick(r, rp))) return binary_slow(ctx, op, lp, rp);
+    }
     if (op == BinOp::ADD) {
         Value sum;
         if (add_strings_fast(l, r, sum)) return sum;
