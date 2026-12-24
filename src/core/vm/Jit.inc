@@ -5214,10 +5214,17 @@ inline QUANTA_JIT_ABI uint64_t native_exit(Frame* f, uint64_t status, JitRt* exi
 // The calls a unit does not inline run through a step, on the native stack; a deep chain of them stays with the interpreter.
 
 #ifdef QUANTA_OPT_BACKEND
+// The count after one more call: a call of a big function counts for more than one (it is that much more of the interpreter's time, as a back edge counts
+// for its loop), so that a function called a few hundred times rather than thousands, a compression routine of 6 KB of bytecode, still gets a body of its own.
+inline uint16_t entry_call_weight(const BytecodeChunk& chunk, uint16_t calls) {
+    const uint32_t div = opt::config().entry_div;
+    const uint32_t w = 1 + (div ? static_cast<uint32_t>(chunk.code.size()) / div : 0);
+    return static_cast<uint16_t>(std::min<uint32_t>(calls + w, 0xFFFF));
+}
 void opt_note_call(const BytecodeChunk& chunk, Frame& callee) {
     if (chunk.opt_entry == 2) return;
     if (chunk.opt_entry == 0) {
-        if (++chunk.opt_calls < opt::config().entry_arm_at) return;
+        if ((chunk.opt_calls = entry_call_weight(chunk, chunk.opt_calls)) < opt::config().entry_arm_at) return;
         init_once();
         if (!g_cfg.opt || !opt::config().enabled || !opt::config().entry || chunk.code.size() == 0 ||
             chunk.code.size() > opt::config().max_insns * 8u) {
@@ -5267,7 +5274,7 @@ int opt_fn_enter(Frame& f) {
         return r;
     }
     if (chunk.opt_entry != 1) return 0;
-    if (chunk.opt_calls < opt::config().entry_compile_at) { chunk.opt_calls++; return 0; }
+    if (chunk.opt_calls < opt::config().entry_compile_at) { chunk.opt_calls = entry_call_weight(chunk, chunk.opt_calls); return 0; }
     if (opt_refused().count({&chunk, 0})) { opt_entry_settled(chunk, 2); return 0; }
     if (!entry_depth_ok()) return 0;
     const int r = opt_osr(f, 0, f.acc);
