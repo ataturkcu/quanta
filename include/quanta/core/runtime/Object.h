@@ -772,6 +772,8 @@ public:
     bool is_dense_with_trailing_holes() const;
 
     bool proto_chain_has_no_indices() const;
+    // Whether some element is kept by number outside the elements (an index far past the others).
+    bool has_sparse_elements() const;
     // Where this thread keeps proto_chain_has_no_indices()'s one-entry memo (the chain's head, the epoch it was asked at, the answer as a byte), for
     // generated code that asks the same question without the call: the optimizing tier's inline Array.prototype.push.
     static void chain_memo_addresses(const void*& head, const void*& epoch, const void*& answer);

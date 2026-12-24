@@ -2401,6 +2401,11 @@ void Object::chain_memo_addresses(const void*& head, const void*& epoch, const v
     answer = &g_chain_memo_answer;
 }
 
+bool Object::has_sparse_elements() const {
+    auto* s = sparse_overflow();
+    return s && !s->empty();
+}
+
 bool Object::proto_chain_has_no_indices() const {
     Object* head = proto_;
     const uint64_t epoch = proto_epoch_;

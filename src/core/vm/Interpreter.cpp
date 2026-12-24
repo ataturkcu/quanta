@@ -2333,6 +2333,32 @@ inline bool dense_element_slot(const Value& receiver, uint32_t index, Object*& o
 // An ordinary object -- or an array that is not dense just now: it has holes, the digits of a BigInteger being filled from the top -- that keeps indexed properties as elements (a BigInteger's digits, a jQuery set, a list a library builds on `{}` or a function's prototype):
 // the element is there as the object holds it when no index has a descriptor of its own and no hole is recorded, which is all get_element looks at before it
 // reads the storage. The generic handler turns the index into a string and asks the property map, a hundred times the cost.
+// Whether nothing on obj's prototype chain can answer an index: every object on it ordinary, an array or a function (no string wrapper, typed array or
+// proxy, whose indices are their own), with no elements, no index descriptor and no element kept by number. Asked once for each chain head while the
+// prototype epoch stands (a prototype set, an element or property added to a prototype moves it).
+inline bool chain_plain_no_indices(const Object* obj) {
+    static constinit thread_local const Object* memo_head = nullptr;
+    static constinit thread_local uint64_t memo_epoch = ~0ull;
+    static constinit thread_local uint64_t memo_gen = ~0ull;
+    static constinit thread_local bool memo_answer = false;
+    const Object* head = obj->get_prototype_raw();
+    const uint64_t epoch = Object::proto_epoch(), gen = Collector::sweep_generation();
+    if (head == memo_head && epoch == memo_epoch && gen == memo_gen) return memo_answer;
+    bool answer = true;
+    int depth = 0;
+    for (const Object* p = head; p; p = p->get_prototype_raw()) {
+        const auto t = p->get_type();
+        if ((t != Object::ObjectType::Ordinary && t != Object::ObjectType::Array && t != Object::ObjectType::Function) || ++depth > 32 || p->element_count() != 0 ||
+            p->has_index_descriptor()) { answer = false; break; }
+        if (p->has_sparse_elements()) { answer = false; break; }
+    }
+    memo_head = head;
+    memo_epoch = epoch;
+    memo_gen = gen;
+    memo_answer = answer;
+    return answer;
+}
+
 inline bool plain_element_slot(const Value& receiver, uint32_t index, Object*& out) {
     if (!receiver.is_object()) return false;
     Object* obj = receiver.as_object();
@@ -2406,6 +2432,7 @@ inline bool typed_element_slot(const Value& receiver, uint32_t index, TypedArray
 // of the same shape. Entries validate both. Falls through to the ordinary,
 // unmodified get_named() slow path (fb=nullptr) on any miss -- own-property
 // only, no inherited-property (proto) cache here.
+const bool g_keyed_mega = [] { const char* e = std::getenv("QUANTA_KEYED_MEGA"); return !(e && e[0] == '0'); }();
 Value get_keyed(Context& ctx, const Value& receiver, const std::string& key, KeyedFeedback* fb, Function* owner = nullptr, bool rooted = false) {
     Object* obj = as_object_like(receiver);
     if (obj && fb && !fb->mega && shape_fast_path_ok(obj->get_type()) &&
@@ -2416,10 +2443,20 @@ Value get_keyed(Context& ctx, const Value& receiver, const std::string& key, Key
             if (slot) return *slot;
         }
     }
+    // A site past its own entries (a symbol table read with many keys): the cache every named read shares, under the interned name (a key no shape has
+    // ever held is not interned, and goes the general way). It learns from what the general way finds.
+    const std::string* shared_key = nullptr;
+    if (obj && fb && fb->mega && g_keyed_mega && obj->get_type() == Object::ObjectType::Ordinary && mega_name_ok(key) && !obj->has_any_descriptor_override()) {
+        if ((shared_key = Shape::intern_existing(key))) {
+            Value v;
+            if (mega_probe(obj, shared_key, v)) return v;
+        }
+    }
     // What the entries cannot answer (an inherited property, a primitive's), from a GetNamed cache this site keeps for the key: get_named reads it the way
     // a site with that name would, its prototype and descriptor entries included. Not for an index-like key, which no GetNamed site is ever asked.
     FeedbackSlot* named = (fb && rooted && owner && !key.empty() && !(key[0] >= '0' && key[0] <= '9')) ? fb->named_read_slot(key) : nullptr;
     Value result = get_named(ctx, receiver, key, named, named ? owner : nullptr, named != nullptr);
+    if (shared_key && !ctx.has_exception()) mega_learn(obj, shared_key);
     if (!ctx.has_exception() && obj && fb && !fb->mega &&
         shape_fast_path_ok(obj->get_type()) && !obj->has_descriptor_override(key)) {
         Shape* s = obj->get_shape();

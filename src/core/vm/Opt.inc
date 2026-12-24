@@ -532,6 +532,7 @@ struct Config {
     bool wrap_trees = true;            // QUANTA_OPT_WRAP_TREES=0: ToInt32 of a sum of sums of int32 values stays in doubles
     bool rt_own_inline = true;         // QUANTA_OPT_RT_OWN_INLINE=0: a named read left to the runtime reads no own slot in line
     bool mega_calls = true;            // QUANTA_OPT_MEGA_CALLS=0: a call at a site with more callees than ways looks its thunk up the long way each time
+    bool plain_absent = true;          // QUANTA_OPT_PLAIN_ABSENT=0: an element read past an object's elements or at a hole goes the generic way, also where nothing inherited has an index
     bool typed_jit_data = true;        // QUANTA_OPT_TYPED_JIT_DATA=0: a view's data is found through its buffer (three loads), not read from the view
     bool typed_epoch = true;           // QUANTA_OPT_TYPED_EPOCH=0: a loop that calls out checks a typed-array view in full on every read, not only that no buffer was detached
     bool str_index_units = true;       // QUANTA_OPT_STR_INDEX_UNITS=0: s[i] of a string with multi-byte text takes the runtime's keyed read
@@ -836,6 +837,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_STR_INDEX_UNITS")) c.str_index_units = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TYPED_EPOCH")) c.typed_epoch = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TYPED_JIT_DATA")) c.typed_jit_data = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_PLAIN_ABSENT")) c.plain_absent = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_STR")) c.inline_truthy_str = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COLD_LIVE")) c.cold_live = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_CALL_SCAN")) c.shared_call_scan = std::atoi(e) != 0;
@@ -9929,6 +9931,12 @@ inline QUANTA_JIT_ABI uint64_t helper_plain_load(VM::Frame* f, uint64_t obj_ptr,
     const uint32_t idx = static_cast<uint32_t>(index);
     Object* slot_owner;
     if (plain_element_slot(Value(o), idx, slot_owner)) return std::bit_cast<uint64_t>(slot_owner->get_element_unchecked(idx));
+    // An index the object does not hold (past its elements, or a hole), where nothing it inherits can hold one either: undefined, with no key made and no
+    // walk of the chain by name (a scanner's `while (s[i])` past the end of an array).
+    if (config().plain_absent && (o->get_type() == Object::ObjectType::Ordinary || o->get_type() == Object::ObjectType::Array) && !o->has_index_descriptor() &&
+        (idx >= o->element_count() || o->element_is_hole(idx)) && VM::chain_plain_no_indices(o)) {
+        if (!o->has_sparse_elements()) return std::bit_cast<uint64_t>(Value());
+    }
     return rt_run(f, f->instr_pc, [&](Context& ctx) { return get_keyed(ctx, Value(o), std::to_string(idx), d->kf); });
 }
 inline QUANTA_JIT_ABI void helper_barrier_env(Environment* env, uint64_t bits) noexcept {
