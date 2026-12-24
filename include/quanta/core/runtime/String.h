@@ -308,6 +308,7 @@ public:
 
     // O(1) when both sides are large; flattens lazily on first read
     static String* make_concat(String* a, String* b);
+    [[gnu::noinline]] static String* make_concat_general(String* a, String* b);
     // a + b + c ...: small flat strings joined into one flat cell, with no cell made for a + b; otherwise make_concat from the left. The caller has checked the length.
     static String* make_concat_n(String* const* parts, size_t n);
     // `s + number` (number_first: `number + s`): the join, with the number's text made in place (Value::number_to_chars) and no cell of its own when the

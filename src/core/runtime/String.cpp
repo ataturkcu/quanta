@@ -678,6 +678,15 @@ String* String::make_concat_n(String* const* parts, size_t n) {
 }
 
 String* String::make_concat(String* a, String* b) {
+    // An append to the newest slice of an append buffer (`s += c` in a loop), in place: asked first, in a front that saves nothing for the other cases.
+    if (a && b && a->is_cons_ && a->is_slice_ && !b->is_cons_ && a->slice_.offset == 0 && a->slice_.parent->builder_ &&
+        a->slice_.length == a->slice_.parent->data_.size() && !b->data_.empty() && a->slice_.length != 0 &&
+        static_cast<size_t>(a->slice_.length) + b->data_.size() <= kMaxBytes)
+        if (String* s = builder_append(a, b)) return s;
+    return make_concat_general(a, b);
+}
+
+String* String::make_concat_general(String* a, String* b) {
     if (!a || a->empty()) return b;
     if (!b || b->empty()) return a;
     if (__builtin_expect(a->byte_size() + b->byte_size() > kMaxBytes, 0) && Object::current_context_) {
