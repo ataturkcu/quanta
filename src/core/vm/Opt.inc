@@ -1005,10 +1005,20 @@ inline void config_init() {
 // element type) and the chain above it reach the original getter. It watches the prototype epoch as well, and when either has moved the chain is walked again.
 struct HeldPropertyGuard { uint64_t epoch; Object* holder; const std::string* key; uint64_t bits; bool typed_length = false; uint64_t proto_epoch = 0; };
 inline std::deque<HeldPropertyGuard>& held_property_cells() { static thread_local std::deque<HeldPropertyGuard> cells; return cells; }
+// One cell for one holder, name and value, whichever unit or site asks (a unit that calls `push` at five places checks one cell, and value numbering merges the
+// five checks): what a cell says is about the property alone, and taking the new epoch for one site takes it for all.
 inline HeldPropertyGuard* make_held_property_guard(uint64_t epoch, Object* holder, const std::string* key, const Value& value) {
+    static thread_local std::map<std::tuple<const Object*, std::string, uint64_t>, HeldPropertyGuard*> by_property;
+    const uint64_t bits = std::bit_cast<uint64_t>(value);
+    auto [it, fresh] = by_property.try_emplace(std::make_tuple(holder, key ? *key : std::string(), bits), nullptr);
+    if (!fresh) {
+        // (an older epoch than the one asked for: the cell looks again the first time it is run)
+        return it->second;
+    }
     auto& cells = held_property_cells();
-    cells.push_back({epoch, holder, key, std::bit_cast<uint64_t>(value)});
-    return &cells.back();
+    cells.push_back({epoch, holder, key, bits});
+    it->second = &cells.back();
+    return it->second;
 }
 // Whether `length` up the chain from `proto` (an ordinary prototype) is the original typed-array getter, with nothing in the way (Interpreter.cpp, typed_length_ok).
 inline bool typed_length_chain_ok(Object* proto) {
@@ -1025,11 +1035,14 @@ inline bool typed_length_chain_ok(Object* proto) {
     return false;
 }
 inline HeldPropertyGuard* make_typed_length_guard(Object* proto) {
+    static thread_local std::unordered_map<const Object*, HeldPropertyGuard*> by_proto;
+    if (auto it = by_proto.find(proto); it != by_proto.end()) return it->second;
     auto& cells = held_property_cells();
     HeldPropertyGuard g{Object::descriptor_epoch(), proto, nullptr, 0};
     g.typed_length = true;
     g.proto_epoch = Object::proto_epoch();
     cells.push_back(g);
+    by_proto.emplace(proto, &cells.back());
     return &cells.back();
 }
 inline QUANTA_JIT_ABI uint64_t helper_held_property(HeldPropertyGuard* guard) noexcept {
@@ -16439,15 +16452,13 @@ inline void Emitter::emit_node(int32_t id) {
             a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(g_.tv.desc_epoch));
             a_.mov_load(RCX, mem(RCX));
             a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(&guard->epoch));
-            a_.mov_load(RDX, mem(RDX));
-            a_.cmp(RCX, RDX);
+            a_.cmp_load(RCX, mem(RDX));
             a_.jcc(CC_NE, moved);
             if (guard->typed_length) {
                 a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(g_.tv.proto_epoch));
                 a_.mov_load(RCX, mem(RCX));
                 a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(&guard->proto_epoch));
-                a_.mov_load(RDX, mem(RDX));
-                a_.cmp(RCX, RDX);
+                a_.cmp_load(RCX, mem(RDX));
                 a_.jcc(CC_NE, moved);
             }
             a_.bind(back);
