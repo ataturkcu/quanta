@@ -563,6 +563,7 @@ struct Config {
     bool inline_typed_length = true; // `ta.length` of a typed array the site has answered for is read inline (QUANTA_OPT_INLINE_TYPED_LENGTH)
     bool elem_nonneg = true;        // the same for an array element read's index (QUANTA_OPT_ELEM_NONNEG)      // an integer product asks its factors' signs (for -0) only when it is zero, on the cold side (QUANTA_OPT_LAZY_MUL_ZERO)
     bool typed_nonneg = true;       // a typed array index read only as one is not sign-checked (the access's own compare does it) (QUANTA_OPT_TYPED_NONNEG)
+    bool coalesce_groups = true;     // two slots' whole groups of values are joined when none meets another (QUANTA_OPT_COALESCE_GROUPS)
     bool coalesce_slots = true;     // a phi and its input on the stack share a slot where their real lives do not meet (QUANTA_OPT_COALESCE_SLOTS)
     bool bool_bits = true;          // a bit operation on booleans is an integer operation (QUANTA_OPT_BOOL_BITS)
     bool inline_proto_read = true;  // `F.prototype` of a function with its prototype field set is read inline (QUANTA_OPT_INLINE_PROTO)
@@ -849,6 +850,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_ELEM_NONNEG")) c.elem_nonneg = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TYPED_NONNEG")) c.typed_nonneg = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COALESCE_SLOTS")) c.coalesce_slots = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_COALESCE_GROUPS")) c.coalesce_groups = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_BOOL_BITS")) c.bool_bits = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_PROTO")) c.inline_proto_read = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_FWD_MEMO")) c.forwarder_memo = std::atoi(e) != 0;
@@ -11073,6 +11075,22 @@ inline bool Emitter::allocate() {
                 for (int32_t in : g_.n[ph].ins) {
                     if (in < 0 || in == ph || !needs_loc(in) || loc_[in].kind != kStack || crosses_step[in] || loc_[in].slot == loc_[ph].slot) continue;
                     if (g_.n[in].rep != g_.n[ph].rep || in_slot[loc_[in].slot].size() > 64 || in_slot[loc_[ph].slot].size() > 64) continue;
+                    // (Two slots that each already hold several values: all of one joins the other when none of its values meets one there. Moving the input
+                    // alone would take it from the values it shares a slot with already, and the copy saved here would come back on their edges.)
+                    if (config().coalesce_groups && (in_slot[loc_[in].slot].size() > 1 || in_slot[loc_[ph].slot].size() > 1)) {
+                        const int32_t from = loc_[in].slot, into = loc_[ph].slot;
+                        bool ok = true;
+                        for (int32_t a : in_slot[from]) {
+                            for (int32_t b : in_slot[into]) if (g_.n[a].rep != g_.n[b].rep || interfere(a, b)) { ok = false; break; }
+                            if (!ok) break;
+                        }
+                        if (ok) {
+                            std::vector<int32_t> group = in_slot[from];
+                            for (int32_t a : group) move_to(a, into);
+                            merged++;
+                            continue;
+                        }
+                    }
                     if (fits(in, loc_[ph].slot)) { move_to(in, loc_[ph].slot); merged++; }
                     else if (fits(ph, loc_[in].slot)) { move_to(ph, loc_[in].slot); merged++; }
                 }
