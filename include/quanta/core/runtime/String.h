@@ -176,6 +176,9 @@ public:
     explicit String(InlineTag) noexcept {}   // data_ is laid over the cell's own bytes by make_flat_concat
     // The same with its flags given at once (one store of the flag word, no read of the new cell): `ascii` is 1 for text known to be ASCII.
     String(InlineTag, uint8_t ascii) noexcept : ascii_(ascii), inline_flat_(true) {}
+    // Short ASCII text held in the std::string's own buffer: no surrogate to join, nothing off the heap to count.
+    struct AsciiTag {};
+    String(AsciiTag, std::string_view sv) : data_(sv), ascii_(1) {}
     explicit String(const std::string& str);
     void gc_trace(class Visitor& v) const;
     explicit String(std::string&& str) noexcept;

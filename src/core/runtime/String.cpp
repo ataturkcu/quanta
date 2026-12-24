@@ -493,8 +493,8 @@ String* String::make_flat_parts(const char* a, size_t alen, const char* b, size_
         if (alen) std::memcpy(small, a, alen);
         if (blen) std::memcpy(small + alen, b, blen);
         void* mem = String::operator new(sizeof(String), PureTag{});
+        if (ascii) return ::new (mem) String(AsciiTag{}, std::string_view(small, n));
         String* s = ::new (mem) String(std::string_view(small, n));
-        if (ascii) s->ascii_ = 1;
         return s;
     }
     if (sizeof(String) + n + 1 > Heap::kMaxTier1Size) return nullptr;

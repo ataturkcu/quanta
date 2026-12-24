@@ -3317,6 +3317,8 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
     auto piece = [&](size_t from, size_t to) -> Value {
         if (ascii_subject) {
             const size_t n = to - from;
+            if (n == 1 && orig[from] < 0x80)
+                if (String* one = String::single_char(static_cast<unsigned char>(orig[from]))) return Value(one);      // (one shared cell per character)
             if (n <= 256) {
                 char narrow[256];
                 for (size_t i = 0; i < n; ++i) narrow[i] = static_cast<char>(orig[from + i]);
