@@ -9132,6 +9132,22 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_setnamed(VM::Frame* f, uint64_t recv, u
     }
     return helper_rt_setnamed_slow(f, recv, val, desc);
 }
+// The named store of a site whose property-adding transitions were past its own when the unit was built (a store that adds a field to the objects of many
+// shapes, as a compiler's node factory does): the transition every such site shares (mega_transition_probe) first, then helper_rt_setnamed. The emitter picks
+// it for such a site, so the other stores pay nothing for it.
+inline QUANTA_JIT_ABI uint64_t helper_rt_setnamed_mega(VM::Frame* f, uint64_t recv, uint64_t val, uint64_t desc) noexcept {
+    if (const Value rv = std::bit_cast<Value>(recv); rv.is_object()) {
+        const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+        Object* obj = rv.as_object();
+        if (Shape* to = VM::mega_transition_probe(obj, d->name)) {
+            const Value v = std::bit_cast<Value>(val);
+            VM::write_barrier_for(obj, v);
+            obj->add_shape_property_cached(*d->name, v, to);
+            return std::bit_cast<uint64_t>(Value());
+        }
+    }
+    return helper_rt_setnamed(f, recv, val, desc);
+}
 // super.name in an inlined method (its frame would have run Op::GetSuper with the method's home object and `this`).
 inline QUANTA_JIT_ABI uint64_t helper_rt_getsuper(VM::Frame* f, uint64_t thisv, uint64_t fnv, uint64_t desc) noexcept {
     const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
@@ -14306,6 +14322,9 @@ inline void Emitter::emit_node(int32_t id) {
             if (n.aux == kRtGetNamed && config().mega_front)
                 if (const FeedbackBody* fb = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(n.imm)->slot->peek(); fb && (fb->mega || fb->proto_mega))
                     helper = reinterpret_cast<const void*>(&helper_rt_getnamed_mega);
+            if (n.aux == kRtSetNamed && config().mega_front)
+                if (const FeedbackBody* fb = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(n.imm)->slot->peek(); fb && fb->transition_mega)
+                    helper = reinterpret_cast<const void*>(&helper_rt_setnamed_mega);
             call_c(helper);
         }
         if (n.rep == Rep::Bool) {
