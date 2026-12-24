@@ -15,6 +15,7 @@
 #include <mimalloc.h>
 #include <atomic>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #ifdef __GLIBC__
 #include <malloc.h>
@@ -755,6 +756,31 @@ void Heap::clear_remembered(const ProbeResult& p) {
     HeapBlock::from_cell(p.cell)->clear_remembered(p.cell);
 }
 
+// What one thread of collect_dead_cells_parallel hands over: the chains of kept blocks it linked lane by lane (in address order), the blocks of those with room,
+// the empty ones, and the blocks it left for the rebuild.
+constexpr size_t kParallelSweepMinBlocks = 512;
+
+struct Heap::ParSweep {
+    struct Part {
+        struct Chain { HeapBlock* head = nullptr; HeapBlock* tail = nullptr; };
+        Chain chain[kNumCellKinds][kLanes];
+        std::vector<HeapBlock*> partial[kNumCellKinds][kLanes];
+        std::vector<HeapBlock*> empty;
+        std::vector<HeapBlock*> deferred;
+        std::vector<DeadCell> dead;
+        std::vector<HeapBlock*> pure;
+        size_t live = 0;
+        size_t freed = 0;
+        void reset() {
+            for (size_t k = 0; k < kNumCellKinds; k++) for (size_t c = 0; c < kLanes; c++) { chain[k][c] = Chain{}; partial[k][c].clear(); }
+            empty.clear(); deferred.clear(); dead.clear(); pure.clear();
+            live = 0; freed = 0;
+        }
+    };
+    std::vector<std::unique_ptr<Part>> parts;
+    int used = 0;
+};
+
 size_t Heap::rebuild_allocation_candidates() {
     // Only the active heap's, matching what the pacing used to ask stats()
     // for -- stats() is a member, and the collector called it on that heap.
@@ -762,6 +788,59 @@ size_t Heap::rebuild_allocation_candidates() {
     size_t live_bytes = 0;
     for (Heap* heap : thread_heaps()) {
         size_t heap_block_live = 0;
+        if (heap->par_sweep_ && heap->par_sweep_->used > 0) {
+            // collect_dead_cells_parallel has done this for every block it could finish; what is left is to join its chains, take its lists, give back its empty
+            // blocks, and do the same for the blocks it left (they had destructors to run first).
+            ParSweep& ps = *heap->par_sweep_;
+            static thread_local HeapBlock* head[kNumCellKinds][kLanes];
+            static thread_local HeapBlock* tail[kNumCellKinds][kLanes];
+            for (size_t k = 0; k < kNumCellKinds; k++) {
+                for (size_t c = 0; c < kLanes; c++) {
+                    head[k][c] = tail[k][c] = nullptr;
+                    auto& partial = heap->partial_blocks_[k][c];
+                    partial.clear();
+                    for (int i = 0; i < ps.used; i++) {
+                        ParSweep::Part& part = *ps.parts[static_cast<size_t>(i)];
+                        const ParSweep::Part::Chain& ch = part.chain[k][c];
+                        if (ch.head) {
+                            if (tail[k][c]) tail[k][c]->set_next(ch.head);
+                            else head[k][c] = ch.head;
+                            tail[k][c] = ch.tail;
+                        }
+                        partial.insert(partial.end(), part.partial[k][c].begin(), part.partial[k][c].end());
+                    }
+                }
+            }
+            for (int i = 0; i < ps.used; i++) {
+                ParSweep::Part& part = *ps.parts[static_cast<size_t>(i)];
+                heap_block_live += part.live;
+                for (HeapBlock* b : part.deferred) {
+                    b->clear_impure_if_empty();
+                    const size_t k = static_cast<size_t>(b->cell_kind());
+                    const size_t lane = size_class_index(b->cell_size()) + (b->pure_origin() ? kNumSizeClasses : 0);
+                    const bool active = b == heap->active_block_[k][lane];
+                    if (!active && b->is_empty()) { part.empty.push_back(b); continue; }
+                    if (!active && !b->is_full()) heap->partial_blocks_[k][lane].push_back(b);
+                    heap_block_live += static_cast<size_t>(b->live_count()) * b->cell_size();
+                    b->set_accounted_live(b->live_count());
+                    if (tail[k][lane]) tail[k][lane]->set_next(b);
+                    else head[k][lane] = b;
+                    tail[k][lane] = b;
+                }
+                for (HeapBlock* b : part.empty) {
+                    heap->block_count_--;
+                    heap->block_allocator_.release_block_region(b);
+                }
+                part.reset();
+            }
+            for (size_t k = 0; k < kNumCellKinds; k++) {
+                for (size_t c = 0; c < kLanes; c++) {
+                    if (tail[k][c]) tail[k][c]->set_next(nullptr);
+                    heap->all_blocks_[k][c] = head[k][c];
+                }
+            }
+            ps.used = 0;
+        } else
         for (size_t k = 0; k < kNumCellKinds; k++) {
             for (size_t c = 0; c < kLanes; c++) {
                 auto& partial = heap->partial_blocks_[k][c];
@@ -903,6 +982,33 @@ void Heap::clear_all_marks() {
     }
 }
 
+void Heap::clear_all_marks_parallel(const ParallelRunner& run) {
+    for (Heap* heap : thread_heaps()) {
+        const size_t chunks = heap->block_allocator_.chunk_count();
+        const ParallelTask task = [&](int id, int n) {
+            const size_t from = chunks * static_cast<size_t>(id) / static_cast<size_t>(n);
+            const size_t to = chunks * static_cast<size_t>(id + 1) / static_cast<size_t>(n);
+            for (size_t ci = from; ci < to; ci++) {
+                char* base = heap->block_allocator_.chunk_base(ci);
+                const auto& used = heap->block_allocator_.used_bits(ci);
+                for (size_t w = 0; w < BlockAllocator::kUsedWords; w++) {
+                    uint64_t bits = used[w];
+                    while (bits) {
+                        const size_t r = w * 64 + static_cast<size_t>(__builtin_ctzll(bits));
+                        bits &= bits - 1;
+                        if (bits) __builtin_prefetch(base + (w * 64 + static_cast<size_t>(__builtin_ctzll(bits))) * HeapBlock::kBlockSize, 1, 3);
+                        reinterpret_cast<HeapBlock*>(base + r * HeapBlock::kBlockSize)->clear_marks();
+                    }
+                }
+            }
+        };
+        // (a small heap is swept on this thread: waking the helpers costs more than its blocks)
+        if (heap->block_count_ >= kParallelSweepMinBlocks) run(task);
+        else task(0, 1);
+        for (LargeCell* lc = heap->large_cells_; lc; lc = lc->next) lc->marked = false;
+    }
+}
+
 void Heap::for_each_cell(const std::function<void(void*, CellKind, bool)>& fn) {
     for (Heap* heap : thread_heaps()) {
         for (size_t k = 0; k < kNumCellKinds; k++) {
@@ -956,6 +1062,79 @@ void Heap::collect_dead_cells(std::vector<DeadCell>& out, std::vector<HeapBlock*
             if (!lc->marked) {
                 out.push_back({reinterpret_cast<char*>(lc) + kLargeHeaderSize, lc->kind, true});
             }
+        }
+    }
+}
+
+void Heap::collect_dead_cells_parallel(std::vector<DeadCell>& out, std::vector<HeapBlock*>& pure_blocks, size_t& freed_now, const ParallelRunner& run) {
+    for (Heap* heap : thread_heaps()) {
+        if (!heap->par_sweep_) heap->par_sweep_ = new ParSweep();
+        ParSweep& ps = *heap->par_sweep_;
+        const size_t chunks = heap->block_allocator_.chunk_count();
+        // (one part for each thread a runner can have: the collector's and at most 15 helpers)
+        while (ps.parts.size() < 16) ps.parts.push_back(std::make_unique<ParSweep::Part>());
+        ps.used = 0;
+        const ParallelTask task = [&](int id, int n) {
+            if (id == 0) ps.used = n;
+            ParSweep::Part& part = *ps.parts[static_cast<size_t>(id)];
+            part.reset();
+            const size_t from = chunks * static_cast<size_t>(id) / static_cast<size_t>(n);
+            const size_t to = chunks * static_cast<size_t>(id + 1) / static_cast<size_t>(n);
+            for (size_t ci = from; ci < to; ci++) {
+                char* base = heap->block_allocator_.chunk_base(ci);
+                const auto& used = heap->block_allocator_.used_bits(ci);
+                for (size_t w = 0; w < BlockAllocator::kUsedWords; w++) {
+                    uint64_t bits = used[w];
+                    while (bits) {
+                        const size_t r = w * 64 + static_cast<size_t>(__builtin_ctzll(bits));
+                        bits &= bits - 1;
+                        // The next block's header is fetched while this one is worked on: the blocks are 16KB apart, so the hardware does not see the pattern.
+                        if (bits) __builtin_prefetch(base + (w * 64 + static_cast<size_t>(__builtin_ctzll(bits))) * HeapBlock::kBlockSize, 1, 3);
+                        HeapBlock* b = reinterpret_cast<HeapBlock*>(base + r * HeapBlock::kBlockSize);
+                        if (!(b->fast_sweepable() && !b->has_impure_cells())) {
+                            if (b->fast_sweepable()) {
+                                part.pure.push_back(b);
+                                if (b->has_impure_cells()) {
+                                    const CellKind kind = b->cell_kind();
+                                    b->for_each_dead_impure_cell([&](void* cell) { part.dead.push_back({cell, kind}); });
+                                }
+                            } else {
+                                const CellKind kind = b->cell_kind();
+                                b->for_each_dead_cell([&](void* cell) { part.dead.push_back({cell, kind}); });
+                            }
+                            part.deferred.push_back(b);
+                            continue;
+                        }
+                        part.freed += b->free_dead_bits();
+                        const size_t k = static_cast<size_t>(b->cell_kind());
+                        const size_t lane = size_class_index(b->cell_size()) + (b->pure_origin() ? kNumSizeClasses : 0);
+                        const bool active = b == heap->active_block_[k][lane];
+                        if (!active && b->is_empty()) { part.empty.push_back(b); continue; }
+                        if (!active && !b->is_full()) part.partial[k][lane].push_back(b);
+                        part.live += static_cast<size_t>(b->live_count()) * b->cell_size();
+                        b->set_accounted_live(b->live_count());
+                        ParSweep::Part::Chain& ch = part.chain[k][lane];
+                        if (ch.tail) ch.tail->set_next(b);
+                        else ch.head = b;
+                        ch.tail = b;
+                    }
+                }
+            }
+            for (size_t k = 0; k < kNumCellKinds; k++)
+                for (size_t c = 0; c < kLanes; c++)
+                    if (part.chain[k][c].tail) part.chain[k][c].tail->set_next(nullptr);
+        };
+        // (a small heap is swept on this thread: waking the helpers costs more than its blocks)
+        if (heap->block_count_ >= kParallelSweepMinBlocks) run(task);
+        else task(0, 1);
+        for (int i = 0; i < ps.used; i++) {
+            ParSweep::Part& part = *ps.parts[static_cast<size_t>(i)];
+            out.insert(out.end(), part.dead.begin(), part.dead.end());
+            pure_blocks.insert(pure_blocks.end(), part.pure.begin(), part.pure.end());
+            freed_now += part.freed;
+        }
+        for (LargeCell* lc = heap->large_cells_; lc; lc = lc->next) {
+            if (!lc->marked) out.push_back({reinterpret_cast<char*>(lc) + kLargeHeaderSize, lc->kind, true});
         }
     }
 }

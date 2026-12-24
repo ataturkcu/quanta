@@ -254,6 +254,16 @@ public:
     // added there; only the blocks with destructors to run first go to `pure_blocks`.
     static void collect_dead_cells(std::vector<DeadCell>& out, std::vector<HeapBlock*>& pure_blocks, bool minor_only, size_t* freed_now = nullptr);
     static size_t free_pure_dead(const std::vector<HeapBlock*>& pure_blocks);
+    // The major sweep's collect_dead_cells, spread over the threads `run` gives (run(task) calls task(id, n) on each of n threads, ids 0..n-1, and returns once all
+    // are done): each takes a range of chunks and visits their blocks in address order, freeing the dead cells of a pure block with nothing to destroy there and
+    // then, while its header is at hand, doing what rebuild_allocation_candidates would do with it. Every other block is left for that function, to see once the
+    // destructors have run. What comes out is what collect_dead_cells(out, pure_blocks, false, &freed_now) gives, in another order, and the next
+    // rebuild_allocation_candidates finishes the work instead of walking the blocks again. (QUANTA_GC_PAR_SWEEP=0: not used.)
+    using ParallelTask = std::function<void(int, int)>;
+    using ParallelRunner = std::function<void(const ParallelTask&)>;
+    // clear_all_marks, the blocks spread over the threads `run` gives in the same way (the large cells on the calling thread).
+    static void clear_all_marks_parallel(const ParallelRunner& run);
+    static void collect_dead_cells_parallel(std::vector<DeadCell>& out, std::vector<HeapBlock*>& pure_blocks, size_t& freed_now, const ParallelRunner& run);
     // Empties the dirty list and re-seeds it with the blocks allocation is
     // currently pointed at. Must run before rebuild_allocation_candidates,
     // which is what releases blocks: a released block must not still be on it.
@@ -385,6 +395,9 @@ private:
     // The bytes of live cells in the blocks, as of the last time they were counted (rebuild_allocation_candidates counts them all; a minor moves it by the
     // change in the blocks it touched).
     size_t block_live_bytes_ = 0;
+    // What collect_dead_cells_parallel leaves for rebuild_allocation_candidates (null when it was not used).
+    struct ParSweep;
+    ParSweep* par_sweep_ = nullptr;
 };
 
 // RAII: makes a heap the thread's active heap for its lifetime.

@@ -332,6 +332,26 @@ public:
 
     std::vector<std::unique_ptr<ParMarker>>& markers() { return markers_; }
 
+    // Runs task(id, n) on the helpers and the calling thread (id 0), n of them in all, and returns once every one is done. Alone on the calling thread
+    // (task(0, 1)) when there are no helpers or the pool is busy.
+    void run_tasks(const Heap::ParallelTask& task) {
+        std::unique_lock<std::mutex> round(round_mutex_, std::try_to_lock);
+        if (!round.owns_lock() || helpers_ == 0) { task(0, 1); return; }
+        ensure_threads();
+        finish_trim();
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            task_ = &task;
+            finished_ = 0;
+            generation_++;
+        }
+        cv_work_.notify_all();
+        task(0, helpers_ + 1);
+        std::unique_lock<std::mutex> lock(m_);
+        cv_done_.wait(lock, [&] { return finished_ == helpers_; });
+        task_ = nullptr;
+    }
+
     // A cycle is over: what capacity a big round grew the helpers' lists to is given back -- by the helpers themselves. A buffer freed by another thread than the one
     // that allocated it is left for its owner to take back, and a helper asleep between rounds never does, so the memory stayed resident however the collecting thread
     // freed it; each helper frees its own lists and hands its idle pages back (mi_collect), in a round of its own that the collecting thread waits for. Only when some list
@@ -371,6 +391,7 @@ private:
         trim_inflight_ = false;
     }
     bool trim_inflight_ = false;   // (guarded by m_)
+    const Heap::ParallelTask* task_ = nullptr;   // (set under m_ before a round of run_tasks starts, cleared after it)
 
     ParallelMarkPool() {
         const char* env = std::getenv("QUANTA_GC_THREADS");
@@ -404,6 +425,8 @@ private:
             }
             if (trim_only_) {
                 trim_markers(*markers_[static_cast<size_t>(id)]);
+            } else if (task_) {
+                (*task_)(id, helpers_ + 1);
             } else {
                 Heap::adopt_heaps(main_heaps_, main_active_);
                 worker(*markers_[static_cast<size_t>(id)]);
@@ -1415,7 +1438,12 @@ size_t run_sweep(bool minor) {
     static const bool poison_now = env_flag("QUANTA_GC_POISON");
     static const bool eager_pure = [] { const char* e = std::getenv("QUANTA_GC_EAGER_PURE"); return !e || std::atoi(e) != 0; }();
     size_t freed_now = 0;
-    Heap::collect_dead_cells(dead, pure_blocks, minor, eager_pure && !poison_now ? &freed_now : nullptr);
+    static const bool par_sweep = [] { const char* e = std::getenv("QUANTA_GC_PAR_SWEEP"); return !e || std::atoi(e) != 0; }();
+    if (!minor && par_sweep && eager_pure && !poison_now) {
+        Heap::collect_dead_cells_parallel(dead, pure_blocks, freed_now, [](const Heap::ParallelTask& task) { ParallelMarkPool::instance().run_tasks(task); });
+    } else {
+        Heap::collect_dead_cells(dead, pure_blocks, minor, eager_pure && !poison_now ? &freed_now : nullptr);
+    }
     const auto sweep_t1 = std::chrono::steady_clock::now();
     size_t dead_by_type[32] = {};
     size_t dead_by_kind[kNumCellKinds] = {};
@@ -2040,7 +2068,9 @@ Collector::SliceResult run_major_slice(std::chrono::microseconds budget) {
     if (!Collector::major_in_progress_) {
         Heap::clear_gc_request();
         auto clear_t0 = std::chrono::steady_clock::now();
-        Heap::clear_all_marks();
+        static const bool par_clear = [] { const char* e = std::getenv("QUANTA_GC_PAR_SWEEP"); return !e || std::atoi(e) != 0; }();
+        if (par_clear) Heap::clear_all_marks_parallel([](const Heap::ParallelTask& task) { ParallelMarkPool::instance().run_tasks(task); });
+        else Heap::clear_all_marks();
         if (prof) std::fprintf(stderr, "[gc-prof] major clear_all_marks=%ldus\n", static_cast<long>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - clear_t0).count()));
         v.reset_for_new_cycle();
         // Symmetric with clear_all_marks: this cycle re-derives reachability
