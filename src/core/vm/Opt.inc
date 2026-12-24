@@ -526,6 +526,7 @@ struct Config {
     bool strict_any = true;            // QUANTA_OPT_STRICT_ANY=0: `===` assumes numbers unless one side is undefined, null or a boolean
     bool inline_charcode = true;       // QUANTA_OPT_CHARCODE=0: s.charCodeAt(i) always calls the helper
     bool proto_mega_probe = true;      // QUANTA_OPT_PROTO_MEGA_PROBE=0: a read at a site past its prototype entries does not ask the shared cache
+    bool mega_front = true;            // QUANTA_OPT_MEGA_FRONT=0: a megamorphic read's shared-cache probe is not tried first, in a front of its own
     bool str_index_units = true;       // QUANTA_OPT_STR_INDEX_UNITS=0: s[i] of a string with multi-byte text takes the runtime's keyed read
     bool inline_truthy_str = true;     // QUANTA_OPT_TRUTHY_STR=0: a string's truth is the helper's
     bool callee_env_names = true;      // QUANTA_OPT_CALLEE_ENV_NAMES=0: an inlined callee's by-name read of its own scope asks the runtime each time (as before)
@@ -821,6 +822,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_INSNS")) c.thunk_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_CHARCODE")) c.inline_charcode = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_MEGA_PROBE")) c.proto_mega_probe = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_MEGA_FRONT")) c.mega_front = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_STR_INDEX_UNITS")) c.str_index_units = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_STR")) c.inline_truthy_str = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COLD_LIVE")) c.cold_live = std::atoi(e) != 0;
@@ -8825,7 +8827,20 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_typeof(VM::Frame* f, uint64_t v, uint64
         return r;
     });
 }
+[[gnu::noinline]] inline uint64_t helper_rt_getnamed_body(VM::Frame* f, uint64_t recv, uint64_t desc) noexcept;
+// A read at a site past its own entries (megamorphic, or past its prototype entries) is answered from the shared cache before anything else, in a front with
+// nothing to save; everything else is the body's. QUANTA_OPT_MEGA_FRONT=0 leaves it all to the body.
 inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, uint64_t, uint64_t desc) noexcept {
+    if ((recv >> 48) == 0x7FF7 && config().mega_front) {
+        const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+        if (const FeedbackBody* fb = d->slot->peek(); fb && (fb->mega || fb->proto_mega)) {
+            uint64_t out;
+            if (VM::mega_probe_quick(std::bit_cast<Value>(recv).as_object(), d->name, out)) return out;
+        }
+    }
+    return helper_rt_getnamed_body(f, recv, desc);
+}
+[[gnu::noinline]] inline uint64_t helper_rt_getnamed_body(VM::Frame* f, uint64_t recv, uint64_t desc) noexcept {
     const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
     // What the interpreter's read handler answers from the site's cache before it asks the general path.
     const Value rv = std::bit_cast<Value>(recv);

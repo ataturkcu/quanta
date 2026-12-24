@@ -1017,6 +1017,25 @@ inline bool mega_probe(const Object* obj, const std::string* name, Value& out) {
     return false;
 }
 
+// mega_probe for a receiver already known to be an object, the Own and ProtoSlot cases only, for the optimized read's front (helper_rt_getnamed): small
+// enough to be inlined there with nothing to save. (No entry is ever learned before mega_entry has registered the table's reset, so reading the table directly
+// finds only entries made under it.)
+[[gnu::always_inline]] inline bool mega_probe_quick(const Object* obj, const std::string* name, uint64_t& out) {
+    if (obj->get_type() != Object::ObjectType::Ordinary || obj->has_any_descriptor_override()) return false;
+    Shape* shape = obj->get_shape();
+    Object* const proto = obj->get_prototype_raw();
+    const MegaEntry& e = g_mega[mega_hash(shape, name, proto, kMegaEntries - 1)];
+    if (e.shape != shape || e.name != name || e.generation != Collector::sweep_generation() || !shape) return false;
+    const Object* holder;
+    if (e.kind == MegaEntry::Own) holder = obj;
+    else if (e.kind == MegaEntry::ProtoSlot && e.proto == proto && e.epoch == Object::proto_epoch()) holder = e.holder;
+    else return false;
+    const Value* slot = holder->get_shape_slot_unchecked(e.slot);
+    if (!slot) return false;
+    out = std::bit_cast<uint64_t>(*slot);
+    return true;
+}
+
 // What a read that has no site to learn into (a computed key, `visitor["visit" + name]`) resolves to on the
 // prototype chain, kept by (receiver shape, interned name, prototype). The shared cache above keeps shape
 // slots only; every method of a class lives in its prototype's descriptor map, so a read of one through a key
