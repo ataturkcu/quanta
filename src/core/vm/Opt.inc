@@ -6931,7 +6931,10 @@ inline void Builder::truncate_arith() {
     }
     if (!any) return;
     auto bitwise = [](K op) { return op == K::AndI || op == K::OrI || op == K::XorI || op == K::ShlI || op == K::SarI || op == K::ShrI; };
-    auto int_store = [&](const Node& u, uint8_t slot) { return u.op == K::StoreTyped && u.imm == 1 && slot == 2; };
+    // (a clamped element is not ToInt32 of the value: 2^31 + 5 is 255 there, its wrapped sum 0)
+    auto int_store = [&](const Node& u, uint8_t slot) {
+        return u.op == K::StoreTyped && u.imm == 1 && slot == 2 && u.aux != static_cast<uint32_t>(TypedArrayBase::ArrayType::UINT8_CLAMPED);
+    };
     // Sums: start from all of them, take away any with a reader that wants the exact value, until nothing changes.
     std::vector<uint8_t> wrap(N, 0);
     for (size_t id = 0; id < N; id++) {
