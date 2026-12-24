@@ -527,6 +527,7 @@ struct Config {
     bool inline_charcode = true;       // QUANTA_OPT_CHARCODE=0: s.charCodeAt(i) always calls the helper
     bool proto_mega_probe = true;      // QUANTA_OPT_PROTO_MEGA_PROBE=0: a read at a site past its prototype entries does not ask the shared cache
     bool mega_front = true;            // QUANTA_OPT_MEGA_FRONT=0: a megamorphic read's shared-cache probe is not tried first, in a front of its own
+    bool wrap_trees = true;            // QUANTA_OPT_WRAP_TREES=0: ToInt32 of a sum of sums of int32 values stays in doubles
     bool str_index_units = true;       // QUANTA_OPT_STR_INDEX_UNITS=0: s[i] of a string with multi-byte text takes the runtime's keyed read
     bool inline_truthy_str = true;     // QUANTA_OPT_TRUTHY_STR=0: a string's truth is the helper's
     bool callee_env_names = true;      // QUANTA_OPT_CALLEE_ENV_NAMES=0: an inlined callee's by-name read of its own scope asks the runtime each time (as before)
@@ -823,6 +824,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_CHARCODE")) c.inline_charcode = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_MEGA_PROBE")) c.proto_mega_probe = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_FRONT")) c.mega_front = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_WRAP_TREES")) c.wrap_trees = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_STR_INDEX_UNITS")) c.str_index_units = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_STR")) c.inline_truthy_str = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COLD_LIVE")) c.cold_live = std::atoi(e) != 0;
@@ -1361,8 +1363,9 @@ private:
     void split_branch_conds();
     void resolve_env_chains();
     void fold();
+    void wrap_trees();
     void cse();
-    void optimize() { fold(); cse(); fold(); }
+    void optimize() { fold(); wrap_trees(); cse(); fold(); }
     void split_butterflies();
     bool late_slots_ = false;
     std::vector<int32_t> compute_rpo();
@@ -7334,6 +7337,75 @@ inline uint64_t boxed_bits(double d) {
     if (b == 0x7FF0000000000000ull) return 0x7FFB000000000000ull;
     if (b == 0xFFF0000000000000ull) return 0x7FFA000000000000ull;
     return 0x7FF8000000000000ull;
+}
+
+// ToInt32 of a sum of sums (`(a + b + 2) | 0`, `(x - y + z) | 0` in code compiled to asm.js style), every leaf an int32, a uint32 or a small integer constant:
+// the double sums are exact (a few terms well inside 2^53), so ToInt32 of the whole is the 32-bit sum that wraps, term by term. Built as a tree of int32 additions
+// with no overflow check (kWrapI32) beside the double one, which goes if nothing else reads it. fold() does the two-leaf case in place. QUANTA_OPT_WRAP_TREES=0
+// turns it off.
+inline void Builder::wrap_trees() {
+    if (!config().wrap_trees) return;
+    constexpr int kMaxLeaves = 8;
+    auto leaf_kind = [&](int32_t x) -> int {   // 1 int leaf, 2 constant, 3 inner sum, 0 none of these
+        const Node& n = g_.n[x];
+        if (n.dead) return 0;
+        if (n.op == K::I32ToF64 || n.op == K::U32ToF64) return 1;
+        if (n.op == K::ConstF64) {
+            const double d = double_of_bits(n.imm);
+            return (std::isfinite(d) && d == std::trunc(d) && std::fabs(d) < 2147483648.0) ? 2 : 0;
+        }
+        if (n.op == K::AddF || n.op == K::SubF) return 3;
+        return 0;
+    };
+    std::function<bool(int32_t, int&, bool&)> fits = [&](int32_t x, int& leaves, bool& deep) {
+        const int k = leaf_kind(x);
+        if (k == 0) return false;
+        if (k != 3) { if (k == 2) deep = true; return ++leaves <= kMaxLeaves; }
+        const Node& n = g_.n[x];
+        const int32_t l = resolve(n.a), r = resolve(n.b);
+        if (l < 0 || r < 0) return false;
+        if (leaf_kind(l) == 3 || leaf_kind(r) == 3) deep = true;
+        return fits(l, leaves, deep) && fits(r, leaves, deep);
+    };
+    for (int32_t blk : g_.rpo) {
+        const std::vector<int32_t> list = g_.b[blk].nodes;
+        std::vector<int32_t> out;
+        out.reserve(list.size());
+        bool changed = false;
+        std::function<int32_t(int32_t)> build = [&](int32_t x) -> int32_t {
+            const Node n = g_.n[x];
+            if (n.op == K::I32ToF64 || n.op == K::U32ToF64) return resolve(n.a);
+            if (n.op == K::ConstF64) {
+                const int32_t c = add_node(blk, K::ConstI32, Rep::I32, -1, -1, 0, js_to_int32(double_of_bits(n.imm)));
+                g_.n[c].state = -1;
+                out.push_back(c);
+                return c;
+            }
+            const int32_t l = build(resolve(n.a));
+            const int32_t r = build(resolve(n.b));
+            const int32_t s = add_node(blk, n.op == K::AddF ? K::AddI : K::SubI, Rep::I32, l, r, 0, kWrapI32);
+            g_.n[s].state = -1;
+            out.push_back(s);
+            return s;
+        };
+        for (int32_t id : list) {
+            if (!g_.n[id].dead && g_.n[id].op == K::ToI32) {
+                const int32_t a = resolve(g_.n[id].a);
+                if (a >= 0 && (g_.n[a].op == K::AddF || g_.n[a].op == K::SubF) && !g_.n[a].dead) {
+                    int leaves = 0;
+                    bool deep = false;
+                    if (fits(a, leaves, deep) && deep) {
+                        const int32_t r = build(a);
+                        g_.repl[id] = r;
+                        g_.n[id].dead = true;
+                        changed = true;
+                    }
+                }
+            }
+            out.push_back(id);
+        }
+        if (changed) g_.b[blk].nodes = std::move(out);
+    }
 }
 
 inline void Builder::fold() {
