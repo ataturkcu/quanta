@@ -833,6 +833,7 @@ struct Cursor {
     size_t units = 0;
     size_t bytes = 0;
     uint64_t used = 0;
+    size_t hits = 0;     // reads answered near this cursor since it was taken (code_unit_at counts them)
 };
 thread_local Cursor g_cursors[kCursorWays];
 thread_local uint64_t g_cursor_tick = 0;
@@ -1041,6 +1042,7 @@ void String::park_utf16(size_t pos, size_t units) const {
         cur->owner = nullptr;
         if (evicted) evicted->in_side_cache_ = evicted->still_cached_elsewhere();
         cur->owner = this;
+        cur->hits = 0;
         in_side_cache_ = true;
         Heap::note_impure(this);
     }
@@ -1054,6 +1056,25 @@ int32_t String::code_unit_at(size_t index) const {
     if (is_ascii()) {
         if (index >= s.size()) return -1;
         return static_cast<int32_t>(static_cast<unsigned char>(s[index]));
+    }
+    // A text read unit by unit many times over (a decoder walking binary data with charCodeAt): once the reads near its cursor have cost about what decoding all of
+    // it would, it is decoded once into the side cache of units the regex engine keeps, and read from there. (The units of a builder's buffer are a prefix of what it
+    // holds later: an index past them takes the walk below.)
+    static const bool units_at = [] { const char* e = std::getenv("QUANTA_STR_UNITS_AT"); return !e || e[0] != '0'; }();
+    if (units_at && in_side_cache_ && s.size() >= kUnitsMinBytes && s.size() <= kUnitsMaxBytes) {
+        bool have = false;
+        for (UnitWay& w : g_units) {
+            if (w.owner != this) continue;
+            have = true;
+            w.used = ++g_units_tick;
+            if (index < w.units.size()) return static_cast<int32_t>(w.units[index]);
+            break;
+        }
+        if (!have)
+            if (Cursor* c = find_cursor(this); c && ++c->hits * 64 >= s.size()) {
+                const std::u16string_view u = utf16_units(nullptr);
+                if (index < u.size()) return static_cast<int32_t>(u[index]);
+            }
     }
     size_t pos, units;
     seek_utf16(s, index, pos, units);
