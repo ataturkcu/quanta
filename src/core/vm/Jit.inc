@@ -3146,8 +3146,8 @@ struct EpochSiteOut { uint32_t off; uint32_t target; uint8_t kind; uint64_t expe
 inline void epoch_sites_add(void* mem, uint8_t* start, const std::vector<EpochSiteOut>& sites);
 // One list per kind, so that a move of one epoch looks only at the sites on it; g_epoch_seen is each epoch's value at the last look, and a kind
 // whose epoch still has it is skipped (a site is registered only while it holds, Opt.inc's install patches any that does not).
-static thread_local std::vector<EpochSiteReg> g_epoch_sites[6];   // (static: an inline one left lld-link with ThinLTO on Windows an associative COMDAT whose symbol was gone)
-static thread_local uint64_t g_epoch_seen[5] = {~uint64_t(0), ~uint64_t(0), ~uint64_t(0), ~uint64_t(0), ~uint64_t(0)};
+static thread_local std::vector<EpochSiteReg> g_epoch_sites[7];   // (static: an inline one left lld-link with ThinLTO on Windows an associative COMDAT whose symbol was gone)
+static thread_local uint64_t g_epoch_seen[7] = {~uint64_t(0), ~uint64_t(0), ~uint64_t(0), ~uint64_t(0), ~uint64_t(0), ~uint64_t(0), ~uint64_t(0)};
 // The jump written over the no-op at `at` (code at offset `off` of its unit) to the unit's offset `target`.
 inline void epoch_site_jump(uint8_t* at, uint32_t off, uint32_t target) {
     const int32_t rel = static_cast<int32_t>(static_cast<int64_t>(target) - static_cast<int64_t>(off + 5));
@@ -3156,7 +3156,7 @@ inline void epoch_site_jump(uint8_t* at, uint32_t off, uint32_t target) {
 }
 void epoch_moved() noexcept;
 inline uint64_t epoch_now(uint8_t kind) {
-    return kind == 4 ? Object::const_epoch() : kind == 3 ? Environment::binding_shadow_epoch() : kind ? Object::descriptor_epoch() : Object::proto_epoch();
+    return kind == 6 ? ArrayBuffer::detach_epoch() : kind == 4 ? Object::const_epoch() : kind == 3 ? Environment::binding_shadow_epoch() : kind ? Object::descriptor_epoch() : Object::proto_epoch();
 }
 // Whether a site still holds: kind 5 is a shape's facts (the shape in the word, the facts it needs off in its low bits: Shape::facts), the others an epoch's value.
 inline bool epoch_site_holds(uint8_t kind, uint64_t expect) {
@@ -3182,13 +3182,14 @@ inline void fault_sites_forget(void* mem) {
 #include "Opt.inc"
 #if defined(__linux__) && defined(__x86_64__)
 inline void epoch_sites_add(void* mem, uint8_t* start, const std::vector<EpochSiteOut>& sites) {
-    for (const auto& e : sites) g_epoch_sites[e.kind < 6 ? e.kind : 5].push_back({start + e.off, start + e.target, mem, e.kind, e.expect});
+    for (const auto& e : sites) g_epoch_sites[e.kind < 7 ? e.kind : 5].push_back({start + e.off, start + e.target, mem, e.kind, e.expect});
     if (!sites.empty()) Object::epoch_moved_hook_ = &epoch_moved;
 }
 void epoch_moved() noexcept {
-    bool look[6];
+    bool look[7];
     bool any = false;
-    for (uint8_t k = 0; k < 5; ++k) {
+    for (uint8_t k = 0; k < 7; ++k) {
+        if (k == 5) continue;
         const uint64_t now = epoch_now(k);
         look[k] = now != g_epoch_seen[k] && !g_epoch_sites[k].empty();
         g_epoch_seen[k] = now;
@@ -3200,7 +3201,7 @@ void epoch_moved() noexcept {
     if (!any) return;
     const size_t page = platform::page_size();
     std::vector<uintptr_t> pages;
-    for (uint8_t k = 0; k < 6; ++k) {
+    for (uint8_t k = 0; k < 7; ++k) {
         if (!look[k]) continue;
         for (const EpochSiteReg& r : g_epoch_sites[k]) {
             if (epoch_site_holds(r.kind, r.expect)) continue;
@@ -3213,7 +3214,7 @@ void epoch_moved() noexcept {
     std::sort(pages.begin(), pages.end());
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
     for (uintptr_t pg : pages) mprotect(reinterpret_cast<void*>(pg), page, PROT_READ | PROT_WRITE);
-    for (uint8_t k = 0; k < 6; ++k) {
+    for (uint8_t k = 0; k < 7; ++k) {
         if (!look[k]) continue;
         std::erase_if(g_epoch_sites[k], [&](const EpochSiteReg& r) {
             if (epoch_site_holds(r.kind, r.expect)) return false;

@@ -45,6 +45,8 @@ extern "C" {
 namespace Quanta {
 
 
+constinit thread_local uint64_t ArrayBuffer::detach_epoch_ = 0;
+
 ArrayBuffer::BackingStore::~BackingStore() {
     if (external_release) external_release(data, external_user);
     else ArrayBuffer::deallocate_aligned(data);
@@ -233,6 +235,8 @@ void ArrayBuffer::detach() {
     is_detached_ = true;
     fast_data_ = nullptr;
     detach_all_views();
+    ++detach_epoch_;
+    if (Object::epoch_moved_hook_) Object::epoch_moved_hook_();
     
     set_property("byteLength", Value(0.0));
 }

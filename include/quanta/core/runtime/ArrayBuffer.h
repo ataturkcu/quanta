@@ -67,9 +67,15 @@ private:
 
     std::vector<TypedArrayBase*> attached_views_;
 
+    // Moves each time a buffer of this thread is detached: the optimizing tier's loops that call out keep a view's data from before the loop and check
+    // only this, a patched no-op, where they read through it (Opt.inc's CheckEpoch kind 6).
+    static constinit thread_local uint64_t detach_epoch_;
+
     static constexpr size_t DEFAULT_ALIGNMENT = 16;
 
 public:
+    static uint64_t detach_epoch() { return detach_epoch_; }
+    static const uint64_t* detach_epoch_addr() { return &detach_epoch_; }
     explicit ArrayBuffer(size_t byte_length);
     explicit ArrayBuffer(size_t byte_length, size_t max_byte_length);
     ArrayBuffer(const uint8_t* source, size_t byte_length);

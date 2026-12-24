@@ -382,6 +382,7 @@ struct JitTypedLayout {
     using TA = TypedArrayBase;
     static size_t buffer() { return offsetof(TA, buffer_); }                 // shared_ptr<ArrayBuffer>: the first word is the pointer
     static size_t byte_offset() { return offsetof(TA, byte_offset_); }
+    static size_t jit_data() { return offsetof(TA, jit_data_); }             // uint8_t*: where the elements start, once CheckTyped has passed
     static size_t length() { return offsetof(TA, length_); }
     static size_t array_type() { return offsetof(TA, array_type_); }         // a 32-bit enum
     static size_t length_tracking() { return offsetof(TA, is_length_tracking_); }

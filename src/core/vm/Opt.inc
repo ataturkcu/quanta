@@ -346,6 +346,8 @@ struct Graph {
         const void* desc_epoch = nullptr;       // JitObjectLayout::descriptor_epoch_addr()
         const void* proto_epoch = nullptr;      // JitObjectLayout::proto_epoch_addr()
         const void* const_epoch = nullptr;      // Object::const_epoch_addr()
+        const void* detach_epoch = nullptr;     // ArrayBuffer::detach_epoch_addr()
+        uint64_t detach_epoch_now = 0;          // its value when the graph was made
         const uint8_t* const_slots = nullptr;   // Object::const_slot_table()
         const void* call_entry = nullptr;       // compiled_call_entry()
         const void* call_scan = nullptr;        // compiled_call_scan(): the shared cold side of a call (null: each call writes its own)
@@ -530,6 +532,8 @@ struct Config {
     bool wrap_trees = true;            // QUANTA_OPT_WRAP_TREES=0: ToInt32 of a sum of sums of int32 values stays in doubles
     bool rt_own_inline = true;         // QUANTA_OPT_RT_OWN_INLINE=0: a named read left to the runtime reads no own slot in line
     bool mega_calls = true;            // QUANTA_OPT_MEGA_CALLS=0: a call at a site with more callees than ways looks its thunk up the long way each time
+    bool typed_jit_data = true;        // QUANTA_OPT_TYPED_JIT_DATA=0: a view's data is found through its buffer (three loads), not read from the view
+    bool typed_epoch = true;           // QUANTA_OPT_TYPED_EPOCH=0: a loop that calls out checks a typed-array view in full on every read, not only that no buffer was detached
     bool str_index_units = true;       // QUANTA_OPT_STR_INDEX_UNITS=0: s[i] of a string with multi-byte text takes the runtime's keyed read
     bool inline_truthy_str = true;     // QUANTA_OPT_TRUTHY_STR=0: a string's truth is the helper's
     bool callee_env_names = true;      // QUANTA_OPT_CALLEE_ENV_NAMES=0: an inlined callee's by-name read of its own scope asks the runtime each time (as before)
@@ -830,6 +834,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_RT_OWN_INLINE")) c.rt_own_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_CALLS")) c.mega_calls = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_STR_INDEX_UNITS")) c.str_index_units = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_TYPED_EPOCH")) c.typed_epoch = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_TYPED_JIT_DATA")) c.typed_jit_data = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_STR")) c.inline_truthy_str = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COLD_LIVE")) c.cold_live = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_CALL_SCAN")) c.shared_call_scan = std::atoi(e) != 0;
@@ -6114,6 +6120,10 @@ inline void Builder::hoist_invariants() {
         };
         // Candidates, in the order the blocks come, so that what one takes from another has been moved already.
         std::vector<int32_t> order(g_.rpo.begin(), g_.rpo.end());
+        // A loop that calls out: a view's checks leave it all the same, and each leaves behind a check that no buffer was detached since (a patched no-op), which
+        // is all a call can change of what they vouch for; then the view's data leaves too (its own rule below: once no full check of the view is left in the loop).
+        const bool typed_epoch = opaque && config().typed_epoch;
+        for (int pass = typed_epoch ? 0 : 1; pass < 2; pass++)
         for (int32_t b : order) {
             // A block that not every turn runs (after a branch that can leave the loop) gives up only what reads a view a closure holds -- the variable, its scope's
             // checks, the checks that it is a typed array and its data: reading them early changes nothing, and a check that would not have held there leaves
@@ -6124,6 +6134,9 @@ inline void Builder::hoist_invariants() {
             for (int32_t id : nodes) {
                 const Node nd = g_.n[id];             // (a copy: the clones below grow the node list)
                 if (nd.dead) continue;
+                if (pass == 0 && nd.op != K::CheckTyped) continue;
+                const bool leave_epoch = typed_epoch && nd.op == K::CheckTyped;
+                if (leave_epoch && (nd.state < 0 || g_.states[nd.state].edge_var != -1)) continue;
                 bool movable;
                 bool guard = false;
                 uint32_t cls = 0;
@@ -6204,6 +6217,7 @@ inline void Builder::hoist_invariants() {
                     case K::I32ToF64: case K::U32ToF64: case K::AddF: case K::SubF: case K::MulF: case K::DivF: case K::NegF: case K::AndI: case K::OrI: case K::XorI: case K::ShlI: case K::SarI:
                     case K::ShrI: case K::NotI: break;
                     case K::LoadThis: if (stepping) movable = false; break;
+                    case K::CheckTyped: case K::TypedData: if (!typed_epoch || stepping) movable = false; break;
                     default: movable = false; break;
                     }
                 }
@@ -6253,7 +6267,19 @@ inline void Builder::hoist_invariants() {
                     }
                     g_.repl[id] = result;
                 }
-                g_.n[id].dead = true;
+                if (leave_epoch) {
+                    State st = g_.states[g_.n[id].state];
+                    st.edge_var = -2;
+                    g_.states.push_back(std::move(st));
+                    Node& o = g_.n[id];
+                    o.op = K::CheckEpoch;
+                    o.aux = 6;
+                    o.imm = g_.tv.detach_epoch_now;
+                    o.a = o.b = o.c = -1;
+                    o.state = static_cast<int32_t>(g_.states.size() - 1);
+                } else {
+                    g_.n[id].dead = true;
+                }
                 hoisted_total++;
                 if (field_hoist && nd.op == K::CheckShape) collect_shapes();
             }
@@ -13323,12 +13349,15 @@ inline void Emitter::emit_node(int32_t id) {
     case K::TypedData: {
         const Reg o = use_g(n.a, RAX);
         const Reg d = def_g(id, RDX);
-        // (CheckTyped vouched for every pointer on the way.)
-        a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitTypedLayout::buffer())));
-        a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::buf_fast_data())));
-        a_.mov_load(R11, mem(o, static_cast<int32_t>(JitTypedLayout::byte_offset())));
-        a_.add(RDX, R11);
-        if (d != RDX) a_.mov(d, RDX);
+        // (CheckTyped vouched for the view's own pointer: its buffer still has the bytes the view was made over.)
+        if (config().typed_jit_data) a_.mov_load(d, mem(o, static_cast<int32_t>(JitTypedLayout::jit_data())));
+        else {
+            a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitTypedLayout::buffer())));
+            a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::buf_fast_data())));
+            a_.mov_load(R11, mem(o, static_cast<int32_t>(JitTypedLayout::byte_offset())));
+            a_.add(RDX, R11);
+            if (d != RDX) a_.mov(d, RDX);
+        }
         commit_g(id, d);
         return;
     }
@@ -13349,10 +13378,13 @@ inline void Emitter::emit_node(int32_t id) {
         if (!store) base = use_g(n.c, RDX);
         else {
             if (!int_val) x = use_x(n.c, XMM0);             // (first: a constant goes through RDX)
-            a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitTypedLayout::buffer())));
-            a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::buf_fast_data())));
-            a_.mov_load(R11, mem(o, static_cast<int32_t>(JitTypedLayout::byte_offset())));
-            a_.add(RDX, R11);
+            if (config().typed_jit_data) a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitTypedLayout::jit_data())));
+            else {
+                a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitTypedLayout::buffer())));
+                a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::buf_fast_data())));
+                a_.mov_load(R11, mem(o, static_cast<int32_t>(JitTypedLayout::byte_offset())));
+                a_.add(RDX, R11);
+            }
             if (int_val) xi = use_g(n.c, RAX);              // (after: o may be in RAX)
         }
         uint8_t scale = 1;
@@ -15975,7 +16007,7 @@ inline void Emitter::emit_node(int32_t id) {
             a_.jcc(CC_NE, dl);
             return;
         }
-        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(eaux == 4 ? g_.tv.const_epoch : eaux ? g_.tv.desc_epoch : g_.tv.proto_epoch));
+        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(eaux == 6 ? g_.tv.detach_epoch : eaux == 4 ? g_.tv.const_epoch : eaux ? g_.tv.desc_epoch : g_.tv.proto_epoch));
         a_.mov_load(RCX, mem(RCX));
         cmp_word(RCX, n.imm, RDX);
         a_.jcc(CC_NE, dl);
@@ -17243,6 +17275,8 @@ inline void Graph::capture_thread() {
     tv.desc_epoch = JitObjectLayout::descriptor_epoch_addr();
     tv.proto_epoch = JitObjectLayout::proto_epoch_addr();
     tv.const_epoch = Object::const_epoch_addr();
+    tv.detach_epoch = ArrayBuffer::detach_epoch_addr();
+    tv.detach_epoch_now = ArrayBuffer::detach_epoch();
     tv.const_slots = Object::const_slot_table();
     tv.call_entry = compiled_call_entry();
     tv.call_scan = compiled_call_scan();

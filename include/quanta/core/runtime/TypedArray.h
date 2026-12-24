@@ -45,6 +45,14 @@ protected:
     ArrayType array_type_;
     size_t bytes_per_element_;
     bool is_length_tracking_;
+    // Where the elements start, while the buffer is neither resizable nor detached (null if it was either when the view was made): the optimizing
+    // tier reads a view through it once its check (the buffer still has its fast bytes, CheckTyped) has passed. Set by the constructors only: a view's
+    // buffer and offset never change, and a buffer's bytes only go (detach), which that check sees.
+    uint8_t* jit_data_ = nullptr;
+    void note_jit_data() {
+        ArrayBuffer* b = buffer_.get();
+        jit_data_ = (b && !b->is_resizable() && !b->is_detached() && b->data()) ? b->data() + byte_offset_ : nullptr;
+    }
 
     uint8_t* get_data_ptr() const;
     // Where element `index` lives, or null when this is not a plain view or the
