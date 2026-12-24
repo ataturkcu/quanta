@@ -563,6 +563,7 @@ struct Config {
     bool inline_typed_length = true; // `ta.length` of a typed array the site has answered for is read inline (QUANTA_OPT_INLINE_TYPED_LENGTH)
     bool elem_nonneg = true;        // the same for an array element read's index (QUANTA_OPT_ELEM_NONNEG)      // an integer product asks its factors' signs (for -0) only when it is zero, on the cold side (QUANTA_OPT_LAZY_MUL_ZERO)
     bool typed_nonneg = true;       // a typed array index read only as one is not sign-checked (the access's own compare does it) (QUANTA_OPT_TYPED_NONNEG)
+    bool root_env_store = true;      // a root's store into its own scope chain goes through the scope nodes its loads use (QUANTA_OPT_ROOT_ENV_STORE)
     bool coalesce_groups = true;     // two slots' whole groups of values are joined when none meets another (QUANTA_OPT_COALESCE_GROUPS)
     bool coalesce_slots = true;     // a phi and its input on the stack share a slot where their real lives do not meet (QUANTA_OPT_COALESCE_SLOTS)
     bool bool_bits = true;          // a bit operation on booleans is an integer operation (QUANTA_OPT_BOOL_BITS)
@@ -851,6 +852,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_TYPED_NONNEG")) c.typed_nonneg = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COALESCE_SLOTS")) c.coalesce_slots = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COALESCE_GROUPS")) c.coalesce_groups = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_ROOT_ENV_STORE")) c.root_env_store = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_BOOL_BITS")) c.bool_bits = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_PROTO")) c.inline_proto_read = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_FWD_MEMO")) c.forwarder_memo = std::atoi(e) != 0;
@@ -2479,6 +2481,9 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             for (; hops > 0; hops--) env = guarded(K::EnvHop, Rep::Tagged, env, -1, 0, 0);
             env = layout_tested(env, sample, slot, F().chunk->names[nidx], laux);
         }
+        // (A store into a scope of the frame's own chain, through the same scope nodes its loads read: the walk out and, under a layout test, the key and flags
+        // are asked once, where the scope node is, instead of at every store.)
+        if (cf_ == 0 && config().root_env_store) if (const int32_t re = root_env(hops); re >= 0) { env = layout_tested(re, root_sample(hops), slot, F().chunk->names[nidx], laux); as_env = true; hops = 0; }
         guarded(K::StoreEnv, Rep::None, val, env, slot | laux | (hops << 8) | (as_env ? 0x10000u : 0u), reinterpret_cast<uint64_t>(F().chunk->names[nidx]));
         return true;
     }
@@ -2553,6 +2558,12 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         const uint32_t slot = code[pc + 1], nidx = u16(pc + 2);
         if (nidx >= F().chunk->names.size() || slot >= JitEnvLayout::kMaxSlots) return false;
         const int32_t val = tagged(value(acc()));
+        if (cf_ == 0 && config().root_env_store) if (const int32_t re = root_env(0); re >= 0) {
+            uint32_t laux = 0;
+            const int32_t env = layout_tested(re, root_sample(0), slot, F().chunk->names[nidx], laux);
+            guarded(K::StoreEnv, Rep::None, val, env, slot | laux | 0x10000u, reinterpret_cast<uint64_t>(F().chunk->names[nidx]));
+            return true;
+        }
         guarded(K::StoreEnv, Rep::None, val, cf_ != 0 ? tagged(value(static_cast<uint32_t>(eo ? F().cur_env_var : F().fn_var))) : -1, slot | (eo ? 0x10000u : 0u), reinterpret_cast<uint64_t>(F().chunk->names[nidx]));
         return true;
     }
