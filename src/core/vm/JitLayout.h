@@ -188,6 +188,7 @@ struct JitCode {
         void* mem = nullptr;
         size_t mem_size = 0;
         size_t code_bytes = 0;
+        uint32_t built_deaths = 0;                           // the chunk's count of lessons (Avoid::deaths) when the unit's graph was built
         uint8_t* base = nullptr;
         uint64_t (QUANTA_JIT_ABI *entry)(void*, JitRt*, const void*) = nullptr;
         std::vector<std::pair<uint32_t, uint32_t>> entries;   // (bytecode pc, native offset)

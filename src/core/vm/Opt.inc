@@ -565,6 +565,7 @@ struct Config {
     bool coalesce_add = true;
     bool chain_layout = true;          // QUANTA_OPT_CHAIN_LAYOUT: a jump's one-predecessor target is laid out after it
     bool array_ctor = true;            // QUANTA_OPT_ARRAY_CTOR: `new Array()` as `[]`
+    bool stale_units = true;           // QUANTA_OPT_STALE_UNITS: a unit built before a lesson it fails on is built again
     bool phi_hints = true;             // QUANTA_OPT_PHI_HINTS: a phi and its inputs prefer one register
     bool coalesce_bits = true;
     bool share_phi_slots = true;
@@ -865,6 +866,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DESC_KNOWN_OWN")) c.desc_known_own = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COALESCE_ADD")) c.coalesce_add = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PHI_HINTS")) c.phi_hints = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_STALE_UNITS")) c.stale_units = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ARRAY_CTOR")) c.array_ctor = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_CHAIN_LAYOUT")) c.chain_layout = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COALESCE_BITS")) c.coalesce_bits = std::atoi(e) != 0;
@@ -17455,6 +17457,7 @@ struct CompileJob {
     std::unique_ptr<JitCode::OptUnit> made;     // (deferred) the unit the code is made for: ninfo.rt is its rt
     Function* owner = nullptr;          // the function of the frame the compile was asked from
     bool has_peek = false;
+    uint32_t built_deaths = 0;          // the chunk's lessons when the graph was built (OptUnit::built_deaths)
     std::vector<Value> held;            // what the graph names that only it may keep alive until the unit is installed
     std::unique_ptr<ValueVectorRoot> root;
     std::unique_ptr<Emitter> em;
@@ -17546,6 +17549,7 @@ inline bool compile_admit(const BytecodeChunk& chunk, uint32_t pc, bool native) 
 
 // The front half: the graph, built on this thread (retrying without a call site that turns out to need a step). False when refused (logged).
 inline bool compile_build(CompileJob& j, const Frame* peek, bool defer) {
+    if (j.chunk->ic_feedback && j.chunk->ic_feedback->deopt) j.built_deaths = static_cast<const Avoid*>(j.chunk->ic_feedback->deopt.get())->deaths;
     for (;; j.attempt++) {
         j.b.reset();
         j.g = std::make_unique<Graph>();
@@ -17621,6 +17625,7 @@ inline bool compile_install(CompileJob& j, JitCode::OptUnit& unit) {
         if (!epoch_site_holds(it->kind, it->expect)) { epoch_site_jump(bytes.data() + it->off, it->off, it->target); it = esites.erase(it); }
         else ++it;
     }
+    unit.built_deaths = j.built_deaths;
     if (!alloc_exec(bytes, mem, size, start)) return false;
     epoch_sites_add(mem, start, esites);
     fault_sites_add(mem, start, fsites);
