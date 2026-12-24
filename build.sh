@@ -228,7 +228,7 @@ phase_configure() {
         "$OBJ_DIR/core/engine" "$OBJ_DIR/core/engine/builtins" "$OBJ_DIR/core/gc" \
         "$OBJ_DIR/core/modules" "$OBJ_DIR/core/runtime" "$OBJ_DIR/core/vm" "$OBJ_DIR/wasm" \
         "$OBJ_DIR/lexer" "$OBJ_DIR/parser" "$OBJ_DIR/parser/ast" \
-        "$OBJ_DIR/pcre2" "$OBJ_DIR/utf8proc" "$OBJ_DIR/mimalloc"
+        "$OBJ_DIR/pcre2" "$OBJ_DIR/pcre2_8" "$OBJ_DIR/utf8proc" "$OBJ_DIR/mimalloc"
 }
 
 phase_thirdparty() {
@@ -236,6 +236,10 @@ phase_thirdparty() {
     for src in "${PCRE2_SOURCES[@]}"; do
         obj="$OBJ_DIR/pcre2/$(basename "${src%.c}").o"
         launch_job "$src" clang "${PCRE2FLAGS[@]}" -c "$src" -o "$obj"
+        PCRE2_OBJECTS+=("$obj")
+        # The 8-bit library too (its names carry _8): a regular expression runs over the bytes of an ASCII subject.
+        obj="$OBJ_DIR/pcre2_8/$(basename "${src%.c}").o"
+        launch_job "$src" clang "${PCRE2FLAGS[@]/-DPCRE2_CODE_UNIT_WIDTH=16/-DPCRE2_CODE_UNIT_WIDTH=8}" -c "$src" -o "$obj"
         PCRE2_OBJECTS+=("$obj")
     done
     obj="$OBJ_DIR/utf8proc/utf8proc.o"

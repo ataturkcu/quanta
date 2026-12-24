@@ -105,6 +105,8 @@ if "%QUANTA_ICU4X%"=="1" (
     set "LIBS=third_party\quanta_icu\target\release\quanta_icu.lib !LIBS! -lntdll -luserenv"
 )
 set "PCRE2FLAGS=%TARGET_FLAGS% -O3 -DPCRE2_CODE_UNIT_WIDTH=16 -DHAVE_CONFIG_H -Ithird_party/pcre2/src %ARCH_FLAGS% -fomit-frame-pointer"
+REM The 8-bit library too (its names carry _8): a regular expression runs over the bytes of an ASCII subject.
+set "PCRE2FLAGS8=%TARGET_FLAGS% -O3 -DPCRE2_CODE_UNIT_WIDTH=8 -DHAVE_CONFIG_H -Ithird_party/pcre2/src %ARCH_FLAGS% -fomit-frame-pointer"
 set "UTF8PROC_FLAGS=%TARGET_FLAGS% -O3 -DUTF8PROC_STATIC -Ithird_party/utf8proc %ARCH_FLAGS% -fomit-frame-pointer"
 REM One object for the whole library: static.c includes every other source.
 REM No MI_MALLOC_OVERRIDE: the C library's own malloc is left alone and
@@ -205,6 +207,7 @@ if not exist "build\obj\lexer" mkdir build\obj\lexer
 if not exist "build\obj\parser" mkdir build\obj\parser
 if not exist "build\obj\parser\ast" mkdir build\obj\parser\ast
 if not exist "build\obj\pcre2" mkdir build\obj\pcre2
+if not exist "build\obj\pcre2_8" mkdir build\obj\pcre2_8
 if not exist "build\obj\utf8proc" mkdir build\obj\utf8proc
 if not exist "build\obj\mimalloc" mkdir build\obj\mimalloc
 if not exist "build\bin" mkdir build\bin
@@ -213,6 +216,8 @@ goto :eof
 :phase_thirdparty
 for %%f in (third_party\pcre2\src\pcre2_auto_possess.c third_party\pcre2\src\pcre2_chartables.c third_party\pcre2\src\pcre2_chkdint.c third_party\pcre2\src\pcre2_compile.c third_party\pcre2\src\pcre2_compile_cgroup.c third_party\pcre2\src\pcre2_compile_class.c third_party\pcre2\src\pcre2_config.c third_party\pcre2\src\pcre2_context.c third_party\pcre2\src\pcre2_convert.c third_party\pcre2\src\pcre2_dfa_match.c third_party\pcre2\src\pcre2_error.c third_party\pcre2\src\pcre2_extuni.c third_party\pcre2\src\pcre2_find_bracket.c third_party\pcre2\src\pcre2_jit_compile.c third_party\pcre2\src\pcre2_maketables.c third_party\pcre2\src\pcre2_match.c third_party\pcre2\src\pcre2_match_data.c third_party\pcre2\src\pcre2_match_next.c third_party\pcre2\src\pcre2_newline.c third_party\pcre2\src\pcre2_ord2utf.c third_party\pcre2\src\pcre2_pattern_info.c third_party\pcre2\src\pcre2_script_run.c third_party\pcre2\src\pcre2_serialize.c third_party\pcre2\src\pcre2_string_utils.c third_party\pcre2\src\pcre2_study.c third_party\pcre2\src\pcre2_substitute.c third_party\pcre2\src\pcre2_substring.c third_party\pcre2\src\pcre2_tables.c third_party\pcre2\src\pcre2_ucd.c third_party\pcre2\src\pcre2_valid_utf.c third_party\pcre2\src\pcre2_xclass.c) do (
     call :compile_pcre2 "%%f" "build\obj\pcre2\%%~nf.o"
+    if errorlevel 1 exit /b 1
+    call :compile_pcre2_8 "%%f" "build\obj\pcre2_8\%%~nf.o"
     if errorlevel 1 exit /b 1
 )
 call :compile_utf8proc "third_party\utf8proc\utf8proc.c" "build\obj\utf8proc\utf8proc.o"
@@ -283,7 +288,7 @@ goto :eof
 REM cmd.exe does not expand *.o wildcards on a plain command line (only
 REM inside a `for` loop does) -- build the object list explicitly first.
 set "OBJLIST="
-for %%d in (core\engine core\engine\builtins core\gc core\modules core\runtime core\vm lexer parser parser\ast wasm pcre2 utf8proc mimalloc) do (
+for %%d in (core\engine core\engine\builtins core\gc core\modules core\runtime core\vm lexer parser parser\ast wasm pcre2 pcre2_8 utf8proc mimalloc) do (
     for %%f in (build\obj\%%d\*.o) do set "OBJLIST=!OBJLIST! "%%f""
 )
 clang++ %CXXFLAGS% %INCLUDES% -fuse-ld=lld -DMAIN_EXECUTABLE -o build\bin\quanta.exe console.cpp ^
@@ -307,6 +312,10 @@ goto :post_compile
 
 :compile_pcre2
 clang %PCRE2FLAGS% -c "%~1" -o "%~2" 2> "%ERRTMP%"
+goto :post_compile
+
+:compile_pcre2_8
+clang %PCRE2FLAGS8% -c "%~1" -o "%~2" 2> "%ERRTMP%"
 goto :post_compile
 
 :compile_utf8proc

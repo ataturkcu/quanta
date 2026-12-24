@@ -223,6 +223,8 @@ public:
     // Whether this string points at other strings (rope, slice or inline-tail link).
     bool is_link() const noexcept { return is_cons_; }
     [[nodiscard]] const std::string& str()   const noexcept { if (is_cons_) ensure_flat(); return data_; }
+    // The bytes when the cell holds them flat already (null for a rope, a tail or a slice): str() without the copy it would make of those.
+    [[nodiscard]] const std::string* flat_bytes() const noexcept { return is_cons_ ? nullptr : &data_; }
     [[nodiscard]] const char*        c_str() const noexcept { return str().c_str(); }
     // A slice knows its byte count without materialising anything.
     [[nodiscard]] size_t             size()  const noexcept {

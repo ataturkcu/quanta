@@ -159,6 +159,8 @@ PCRE2_SRCS = \
     $(PCRE2_DIR)/pcre2_valid_utf.c \
     $(PCRE2_DIR)/pcre2_xclass.c
 PCRE2_OBJS = $(PCRE2_SRCS:$(PCRE2_DIR)/%.c=$(OBJ_DIR)/pcre2/%.o)
+# The 8-bit library as well (its names carry _8): a regular expression runs over the bytes of an ASCII subject without decoding it to UTF-16 first.
+PCRE2_8_OBJS = $(PCRE2_SRCS:$(PCRE2_DIR)/%.c=$(OBJ_DIR)/pcre2_8/%.o)
 
 INCLUDES = -Iinclude -I$(PCRE2_DIR) -I$(UTF8PROC_DIR) -Ithird_party/minicoro -I$(MIMALLOC_DIR)/include
 
@@ -242,7 +244,7 @@ LEXER_OBJECTS = $(LEXER_SOURCES:$(LEXER_SRC)/%.cpp=$(OBJ_DIR)/lexer/%.o)
 PARSER_OBJECTS = $(PARSER_SOURCES:$(PARSER_SRC)/%.cpp=$(OBJ_DIR)/parser/%.o)
 WASM_OBJECTS = $(WASM_SOURCES:$(WASM_SRC)/%.cpp=$(OBJ_DIR)/wasm/%.o)
 
-ALL_OBJECTS = $(CORE_OBJECTS) $(LEXER_OBJECTS) $(PARSER_OBJECTS) $(WASM_OBJECTS) $(PCRE2_OBJS) $(UTF8PROC_OBJS) $(MIMALLOC_OBJS)
+ALL_OBJECTS = $(CORE_OBJECTS) $(LEXER_OBJECTS) $(PARSER_OBJECTS) $(WASM_OBJECTS) $(PCRE2_OBJS) $(PCRE2_8_OBJS) $(UTF8PROC_OBJS) $(MIMALLOC_OBJS)
 
 # Header dependency tracking (-MMD): a header edit rebuilds every dependent TU.
 -include $(CORE_OBJECTS:.o=.d) $(LEXER_OBJECTS:.o=.d) $(PARSER_OBJECTS:.o=.d) $(WASM_OBJECTS:.o=.d)
@@ -290,7 +292,7 @@ $(PCRE2_DIR)/config.h: third_party/pcre2_configs/config.h FORCE | setup-deps
 	    echo "[OK] Installed PCRE2 config.h (Unicode and JIT support)"; \
 	fi
 
-$(PCRE2_OBJS): $(PCRE2_DIR)/config.h
+$(PCRE2_OBJS) $(PCRE2_8_OBJS): $(PCRE2_DIR)/config.h
 
 all: setup-deps build_header $(LIBQUANTA) $(BIN_DIR)/quanta$(EXE_EXT) build_footer
 
@@ -401,6 +403,10 @@ $(OBJ_DIR)/wasm/%.o: $(WASM_SRC)/%.cpp
 $(OBJ_DIR)/pcre2/%.o: $(PCRE2_DIR)/%.c
 	@$(MKDIR_P) $(dir $@)
 	@clang $(PCRE2_CFLAGS) -c $< -o $@ 2>> $(ERROR_LOG) || (echo "[ERROR] Failed: $<" >> $(LOG_FILE) && exit 1)
+
+$(OBJ_DIR)/pcre2_8/%.o: $(PCRE2_DIR)/%.c
+	@$(MKDIR_P) $(dir $@)
+	@clang $(subst -DPCRE2_CODE_UNIT_WIDTH=16,-DPCRE2_CODE_UNIT_WIDTH=8,$(PCRE2_CFLAGS)) -c $< -o $@ 2>> $(ERROR_LOG) || (echo "[ERROR] Failed: $<" >> $(LOG_FILE) && exit 1)
 
 $(OBJ_DIR)/utf8proc/utf8proc.o: $(UTF8PROC_DIR)/utf8proc.c
 	@$(MKDIR_P) $(dir $@)
