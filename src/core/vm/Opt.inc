@@ -529,6 +529,7 @@ struct Config {
     bool mega_front = true;            // QUANTA_OPT_MEGA_FRONT=0: a megamorphic read's shared-cache probe is not tried first, in a front of its own
     bool wrap_trees = true;            // QUANTA_OPT_WRAP_TREES=0: ToInt32 of a sum of sums of int32 values stays in doubles
     bool rt_own_inline = true;         // QUANTA_OPT_RT_OWN_INLINE=0: a named read left to the runtime reads no own slot in line
+    bool mega_calls = true;            // QUANTA_OPT_MEGA_CALLS=0: a call at a site with more callees than ways looks its thunk up the long way each time
     bool str_index_units = true;       // QUANTA_OPT_STR_INDEX_UNITS=0: s[i] of a string with multi-byte text takes the runtime's keyed read
     bool inline_truthy_str = true;     // QUANTA_OPT_TRUTHY_STR=0: a string's truth is the helper's
     bool callee_env_names = true;      // QUANTA_OPT_CALLEE_ENV_NAMES=0: an inlined callee's by-name read of its own scope asks the runtime each time (as before)
@@ -827,6 +828,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_FRONT")) c.mega_front = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_WRAP_TREES")) c.wrap_trees = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_OWN_INLINE")) c.rt_own_inline = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_MEGA_CALLS")) c.mega_calls = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_STR_INDEX_UNITS")) c.str_index_units = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_STR")) c.inline_truthy_str = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COLD_LIVE")) c.cold_live = std::atoi(e) != 0;
@@ -8279,7 +8281,25 @@ inline bool env_direct_allowed(Function* fn) {
     if (n == limit && std::getenv("QUANTA_OPT_ENVDIRECT_LOG")) std::fprintf(stderr, "[envdirect] call #%ld is of \"%s\"\n", n, fn->get_name().c_str());
     return true;
 }
+[[gnu::noinline]] inline uint64_t helper_call_fn_body(VM::Frame* f, uint64_t fn_bits, uint64_t this_bits, const uint64_t* argv) noexcept;
+inline size_t mega_call_index(const JitCallIC* ic, uint64_t fn_bits) { return ((reinterpret_cast<uint64_t>(ic) >> 4) ^ (fn_bits >> 4) ^ (fn_bits >> 13)) & (kMegaCalls - 1); }
+// A call the unit's cache did not have a way for. A site that calls more functions than its cache has ways (a dispatch table's `ops[op](this)`) finds the thunk its
+// call of this function was last given in a table the thread keeps (g_mega_calls), while the thunk stands and no collection has run since (the function's bits
+// name it until then), from a front that saves nothing; everything else is the body's. QUANTA_OPT_MEGA_CALLS=0 turns the table off.
 inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, uint64_t this_bits, const uint64_t* argv) noexcept {
+    if (const JitCallIC* mic = reinterpret_cast<const JitCallIC*>(argv[kCallFnIcSlot])) {
+        const MegaCall& m = g_mega_calls[mega_call_index(mic, fn_bits)];
+        if (m.ic == mic && m.fn_bits == fn_bits && m.shape == (argv[kCallFnMetaSlot] & 0x3F) && m.gen == Collector::sweep_generation()) {
+            NativeThunk* nt = m.nt;
+            if (nt->ok && !nt->building && !nt->stale && !nt->closed) {
+                f->instr_pc = static_cast<uint32_t>(argv[kCallFnMetaSlot] >> 8);
+                return nt->entry(f, fn_bits, this_bits, argv);
+            }
+        }
+    }
+    return helper_call_fn_body(f, fn_bits, this_bits, argv);
+}
+[[gnu::noinline]] inline uint64_t helper_call_fn_body(VM::Frame* f, uint64_t fn_bits, uint64_t this_bits, const uint64_t* argv) noexcept {
     constexpr uint64_t kThrew = ~0ull, kRethrow = ~0ull - 1, kNotFn = ~0ull - 2;
     // The unit wrote the receiver and the arguments as Values into its frame; they are read where they lie.
     const Value fv = std::bit_cast<Value>(fn_bits);
@@ -8371,6 +8391,9 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
     f->instr_pc = static_cast<uint32_t>(meta >> 8);
     if (__builtin_expect(meta & 0x20, 0) && !via_call_pristine(*f, f->instr_pc, fv)) return kNotFn;      // `fn.call(this, ...)`: the interpreter takes it from here
     const bool is_new = (meta & 0x10) != 0;
+    // (The table helper_call_fn's front asks first: the thunk this call is given below is noted there for the site and the function.)
+    JitCallIC* const mic = reinterpret_cast<JitCallIC*>(argv[kCallFnIcSlot]);
+    MegaCall* const mslot = mic && config().mega_calls ? &g_mega_calls[mega_call_index(mic, fn_bits)] : nullptr;
     const FunctionExecutable* ex = fn->get_executable().get();
     const BytecodeChunk* nc0 = ex ? ex->bytecode_chunk.get() : nullptr;
     if (__builtin_expect(g_native_test, 1) && !(meta & 0x20) && !(nc0 && (nc0->native_off >> (is_new ? 1 : 0) & 1))) {
@@ -8467,6 +8490,7 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                         ic->any = 1;
                     }
                 }
+                if (mslot && !(meta & 0x20)) *mslot = {mic, fn_bits, fnt, Collector::sweep_generation(), meta & 0x3F};     // (not a `fn.call(...)` site: its check that `call` is the original stays the body's)
                 return fnt->entry(f, fn_bits, this_bits, argv);
             }
         }

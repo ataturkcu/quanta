@@ -3094,7 +3094,15 @@ inline thread_local std::unordered_map<uint64_t, std::unique_ptr<NativeThunk>> g
 // the thunk the map held for it. Emptied whenever the map changes (an entry added, replaced or erased), so it never names a thunk the map no longer has.
 struct NativeThunkFront { uint64_t key; NativeThunk* nt; };
 inline thread_local NativeThunkFront g_native_thunk_front[256] = {};
-inline void native_thunk_front_clear() noexcept { for (auto& e : g_native_thunk_front) e = {0, nullptr}; }
+// The thunks that calls at sites with more callees than ways were last given (helper_call_fn), by site and function: emptied with the front whenever a
+// thunk is made or let go, so no entry outlives its thunk.
+struct MegaCall { const JitCallIC* ic; uint64_t fn_bits; NativeThunk* nt; uint64_t gen; uint64_t shape; };      // shape: the call's argument count and `new` bit
+constexpr size_t kMegaCalls = 1024;
+inline thread_local MegaCall g_mega_calls[kMegaCalls] = {};
+inline void native_thunk_front_clear() noexcept {
+    for (auto& e : g_native_thunk_front) e = {0, nullptr};
+    for (auto& e : g_mega_calls) e = {nullptr, 0, nullptr, 0, 0};
+}
 // A chunk whose closures stopped sharing their caches (shared_slot_refused): an entry the call sites found for its code is no longer every closure's, so the code ways that name it go.
 void forget_code_ways(const BytecodeChunk* chunk) noexcept {
     for (auto& [key, nt] : g_native_thunks) {
