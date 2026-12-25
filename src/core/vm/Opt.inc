@@ -1148,8 +1148,13 @@ private:
         return emit_in(cb_, op, rep, a, b, aux, imm, c);
     }
     int32_t resolve(int32_t id) const {
-        while (id >= 0 && g_.repl[id] != kNoRepl) id = g_.repl[id];
-        return id;
+        if (id < 0 || g_.repl[id] == kNoRepl) return id;
+        int32_t r = g_.repl[id];
+        if (r < 0 || g_.repl[r] == kNoRepl) return r;
+        while (r >= 0 && g_.repl[r] != kNoRepl) r = g_.repl[r];
+        // (A chain of replacements is walked once: each node on it is pointed at its end, which is what it resolves to as long as the end is not replaced.)
+        for (int32_t x = id; x >= 0 && g_.repl[x] != kNoRepl && g_.repl[x] != r;) { const int32_t nx = g_.repl[x]; g_.repl[x] = r; x = nx; }
+        return r;
     }
 
     // ---- SSA construction (Braun et al.), with kMem as a first-class definition ----
@@ -5874,11 +5879,12 @@ inline void Builder::split_butterflies() {
         std::vector<int32_t> out;
         bool changed = false;
         for (int32_t id : g_.b[blk].nodes) {
-            const Node nd = g_.n[id];
+            const Node& nd = g_.n[id];      // (not a copy, with its operand list: add_node below may move the nodes, and only nd.a is read past it)
             const bool load = nd.op == K::LoadSlot && nd.b < 0;
             const bool store = nd.op == K::StoreSlot && nd.c < 0;
             if (nd.dead || (!load && !store) || nd.imm2 == 1 || nd.a < 0) { out.push_back(id); continue; }
-            const int32_t bf = add_node(blk, K::LoadBfly, Rep::Ptr, nd.a, -1, 0, 0);
+            const int32_t obj = nd.a;
+            const int32_t bf = add_node(blk, K::LoadBfly, Rep::Ptr, obj, -1, 0, 0);
             out.push_back(bf);
             out.push_back(id);
             if (load) g_.n[id].b = bf; else g_.n[id].c = bf;

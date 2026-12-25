@@ -1121,7 +1121,7 @@ public:
         note_shape_facts();
         for (uint32_t i = 0; i < n; i++) *shape_slot_ptr(i) = Value();
     }
-    [[gnu::always_inline]] void add_shape_property_cached(const std::string&, const Value& value, Shape* to_shape) {
+    [[gnu::always_inline]] void add_shape_property_cached(std::string_view, const Value& value, Shape* to_shape) {      // (the key only names the call: a literal makes no string)
         shape_ = to_shape;
         note_shape_facts();
         const uint32_t new_count = to_shape->slot_count();
