@@ -6,6 +6,7 @@
 
 #include "quanta/core/vm/ProfPhase.h"
 #include "quanta/core/runtime/ShapeCaches.h"
+#include "quanta/core/runtime/MapSet.h"
 #include "quanta/core/engine/HostHooks.h"
 #include "JitLayout.h"
 // The baseline JIT (Jit.inc, included further down) needs these at file scope.

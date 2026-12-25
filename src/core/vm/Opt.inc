@@ -4035,7 +4035,9 @@ constexpr struct { const char* name; uint8_t recv; bool any_arg; uint8_t max_arg
     {"endsWith", 1, false, 2}, {"includes", 1, false, 2}, {"fromCharCode", 8, false, 2}, {"isArray", 8, true, 1},
     {"hasOwnProperty", 4, false, 1}, {"push", 2, true, 1}, {"pop", 2, false, 0}, {"sin", 8, false, 1}, {"cos", 8, false, 1},
     {"tan", 8, false, 1}, {"atan", 8, false, 1}, {"atan2", 8, false, 2}, {"exp", 8, false, 1}, {"log", 8, false, 1},
-    {"hasOwn", 8, true, 2}, {"isNaN", 8, false, 1}};
+    {"hasOwn", 8, true, 2}, {"isNaN", 8, false, 1},
+    // (Map.prototype.get, set and has and Set.prototype.has and add, each by identity: another function of the same name is not taken)
+    {"get", 8, true, 1}, {"set", 8, true, 2}, {"has", 8, true, 1}, {"add", 8, true, 1}};
 
 // What a call of a whitelisted native (K::CallNative) can do besides answer, for the passes that ask what a node breaks: 0 nothing (s.charCodeAt(i) and
 // Array.isArray(x), which read and allocate at most: the helper's other cases run the native on a string receiver and primitive arguments, or on a proxy,
@@ -4435,6 +4437,24 @@ inline bool Builder::native_by_rules(Function* fn, int32_t callee_node, Function
             if (io.is_function() && io.as_function() == fn) d->special = 8;
         }
         if (name == "isNaN" && argc == 1) d->special = 9;
+        if (name == "get" || name == "set" || name == "has" || name == "add") {
+            // m.get(k), m.set(k, v), m.has(k), s.has(k) and s.add(k) on a Map or a Set (specials 10 to 14), which run no script whatever the key: the
+            // collection's own lookup, without the call through the function object. Only the real methods, with every argument given.
+            Object* global = g_.frame->ctx->get_global_object();
+            auto method = [&](const char* ctor, const char* m) -> Function* {
+                const Value c = global ? global->get_property(ctor) : Value();
+                const Value p = c.is_function() ? c.as_function()->get_property("prototype") : Value();
+                const Value f = p.is_object() ? p.as_object()->get_property(m) : Value();
+                return f.is_function() ? f.as_function() : nullptr;
+            };
+            const bool want = config().native_specials;
+            if (want && name == "get" && argc == 1 && method("Map", "get") == fn) d->special = 10;
+            else if (want && name == "set" && argc == 2 && method("Map", "set") == fn) d->special = 11;
+            else if (want && name == "has" && argc == 1 && method("Map", "has") == fn) d->special = 12;
+            else if (want && name == "has" && argc == 1 && method("Set", "has") == fn) d->special = 13;
+            else if (want && name == "add" && argc == 1 && method("Set", "add") == fn) d->special = 14;
+            else continue;
+        }
         if (name == "slice" && argc >= 1) {
             // String.prototype.slice is cut in place for a single-byte string and number bounds (special 4); the array one stays a call.
             Object* global = g_.frame->ctx->get_global_object();
@@ -8387,6 +8407,20 @@ inline QUANTA_JIT_ABI uint64_t helper_call_native(VM::Frame* f, const JitCode::O
         uint64_t bits;
         std::memcpy(&bits, &r, 8);
         return bits;
+    }
+    if (d->special >= 10 && d->special <= 14) {
+        // A Map's or a Set's own lookup (what map_get, map_set, map_has, set_has and set_add do once they have checked the receiver), which
+        // compares keys by SameValueZero and runs nothing of the program's. Any other receiver goes the long way, and throws there.
+        Object* o = th.as_object_or_null();
+        const bool is_map = o && o->get_type() == Object::ObjectType::Map, is_set = o && o->get_type() == Object::ObjectType::Set;
+        switch (d->special) {
+        case 10: if (is_map) return std::bit_cast<uint64_t>(static_cast<Map*>(o)->get(args[0])); break;
+        case 11: if (is_map) { static_cast<Map*>(o)->set(args[0], args[1]); return this_bits; } break;
+        case 12: if (is_map) return std::bit_cast<uint64_t>(Value(static_cast<Map*>(o)->has(args[0]))); break;
+        case 13: if (is_set) return std::bit_cast<uint64_t>(Value(static_cast<Set*>(o)->has(args[0]))); break;
+        case 14: if (is_set) { static_cast<Set*>(o)->add(args[0]); return this_bits; } break;
+        }
+        return kNo;
     }
     if (!d->any_arg)
         for (uint32_t i = 0; i < d->argc; i++) {
