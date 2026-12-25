@@ -644,6 +644,7 @@ struct Config {
     bool rt_key_trim = true;          // QUANTA_OPT_RT_KEY_TRIM=0: a generic element read or store tests its key's exponent before converting it
     bool snap_reuse = true;           // QUANTA_OPT_SNAP_REUSE=0: every guard works out its state again, even with nothing written since the last
     bool soft_generic_set = true;     // QUANTA_OPT_SOFT_GENERIC_SET=0: a cautious unit steps an element store whose key is not known to be a number
+    bool soft_key_num = true;         // QUANTA_OPT_SOFT_KEY_NUM=0: a cautious unit whose failures were not on numbers still takes an element key not known to be one generically
     bool rt_propkey = true;           // QUANTA_OPT_RT_PROPKEY=0: ToPropertyKey of anything but a number, and ToPropertyKeyStrict, step the interpreter
     bool rt_fincomputed = true;       // QUANTA_OPT_RT_FINCOMPUTED=0: an object literal's computed property steps the interpreter
     bool str_iter = true;             // QUANTA_OPT_STR_ITER=0: a for-of over a string steps the interpreter at each turn
@@ -935,6 +936,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_RT_FINCOMPUTED")) c.rt_fincomputed = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_PROPKEY")) c.rt_propkey = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_GENERIC_SET")) c.soft_generic_set = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_SOFT_KEY_NUM")) c.soft_key_num = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_KEYED_MORE")) c.keyed_more = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PUSHPOP")) c.inline_pushpop = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PUSH_CHAIN")) c.push_chain_guard = std::atoi(e) != 0;
@@ -2247,7 +2249,9 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         }
     }
     if (soft() && cf_ == 0 && avoided(pc) && !generic_keyed_set && !loose_only_) return false;   // (also a site with a plain form, which speculates like the one that failed)
-    if (soft()) {
+    // (Where the unit was made cautious by failures that were not on numbers, a key not known to be a number is guarded as one: such a guard does not repeat
+    // what failed.)
+    if (soft() && (!config().soft_key_num || soft_num())) {
         auto known = [&](uint32_t var) { return g_.n[resolve(value(var))].rep == Rep::F64; };
         switch (op) {
         case Op::GetKeyed: if (!known(F().acc_var)) return false; break;
