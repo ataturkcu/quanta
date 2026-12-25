@@ -548,6 +548,7 @@ struct Config {
     bool unsigned_cmp = true;          // QUANTA_OPT_UNSIGNED_CMP=0: a comparison of two uint32 values stays a double comparison
     bool wrap_trees = true;            // QUANTA_OPT_WRAP_TREES=0: ToInt32 of a sum of sums of int32 values stays in doubles
     bool rt_own_inline = true;         // QUANTA_OPT_RT_OWN_INLINE=0: a named read left to the runtime reads no own slot in line
+    bool rt_ic = true;                 // QUANTA_OPT_RT_IC=0: a named read built before its site learned keeps no shape and slot of its own for the code to compare
     bool mega_scan = true;             // QUANTA_OPT_MEGA_SCAN: the shared call scan asks the mega table itself
     bool mega_calls = true;            // QUANTA_OPT_MEGA_CALLS=0: a call at a site with more callees than ways looks its thunk up the long way each time
     bool charcode_units = true;        // QUANTA_OPT_CHARCODE_UNITS=0: s.charCodeAt(i) of a long text with multi-byte characters calls the helper every time
@@ -873,6 +874,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_POLY_SETS_MISS")) c.poly_sets_miss = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TRUNC")) c.truncate_arith = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_OWN_INLINE")) c.rt_own_inline = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_RT_IC")) c.rt_ic = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_CALLS")) c.mega_calls = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_SCAN")) c.mega_scan = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_STR_INDEX_UNITS")) c.str_index_units = std::atoi(e) != 0;
@@ -9557,7 +9559,15 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, u
             if (!obj->has_any_descriptor_override() || (config().desc_miss_read && desc_miss(d, obj))) {
                 for (uint8_t k = 0; k < fb->count; k++) {
                     const FeedbackSlot::Entry& e = fb->entries[k];
-                    if (e.word == word && !e.is_accessor) return std::bit_cast<uint64_t>(*obj->shape_slot_for_cached_index(e.slot_index));
+                    if (e.word == word && !e.is_accessor) {
+                        // (Kept for the code to compare first when the unit was built with nothing learned here: an ordinary object's own data slot, no descriptors.)
+                        if (!(e.word & FeedbackBody::Entry::kSlow) && (e.word & FeedbackBody::Entry::kTypeBits) == static_cast<uint64_t>(Object::ObjectType::Ordinary) && !obj->has_any_descriptor_override()) {
+                            auto* md = const_cast<JitCode::OptUnit::RtDesc*>(d);
+                            md->ic_word = word;
+                            md->ic_slot = e.slot_index;
+                        }
+                        return std::bit_cast<uint64_t>(*obj->shape_slot_for_cached_index(e.slot_index));
+                    }
                 }
                 Value out;
                 if (VM::inherited_data_entry(*fb, obj, out)) return std::bit_cast<uint64_t>(out);
@@ -14304,6 +14314,29 @@ inline void Emitter::emit_node(int32_t id) {
                     a_.jmp(*fast_done);
                     a_.bind(miss);
                 }
+                a_.bind(slow);
+            } else if (config().rt_ic && !(fb && fb->mega)) {
+                // Nothing learned when the unit was built: the shape and slot the helper last answered an ordinary object from (RtDesc::ic_word), compared here.
+                Label& slow = new_label();
+                fast_done = &new_label();
+                const Reg v = use_g(n.a, RAX);
+                a_.mov(RCX, v);
+                a_.shr_imm(RCX, 48);
+                a_.cmp32_imm(RCX, 0x7FF7);
+                a_.jcc(CC_NE, slow);
+                a_.mov(RCX, v);
+                a_.shl_imm(RCX, 16);
+                a_.shr_imm(RCX, 16);
+                a_.test8_mem_imm(mem(RCX, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
+                a_.jcc(CC_NE, slow);
+                a_.mov_load(RDX, mem(RCX, static_cast<int32_t>(JitObjectLayout::shape())));
+                a_.mov_imm64(R11, n.imm);
+                a_.cmp_load(RDX, mem(R11, static_cast<int32_t>(offsetof(JitCode::OptUnit::RtDesc, ic_word))));
+                a_.jcc(CC_NE, slow);
+                a_.mov_load32(RDX, mem(R11, static_cast<int32_t>(offsetof(JitCode::OptUnit::RtDesc, ic_slot))));
+                a_.mov_load(RCX, mem(RCX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                a_.mov_load(RAX, mem_idx(RCX, RDX, 8));
+                a_.jmp(*fast_done);
                 a_.bind(slow);
             }
         }

@@ -251,6 +251,9 @@ struct JitCode {
             // A `.length` read that last met a typed array whose own length it could answer (helper_rt_getnamed fills it): the view's shape and prototype
             // words and the two epochs that held, which the generated code compares before it reads the length itself.
             uint64_t tl_word = 0, tl_proto = 0, tl_pe = 0, tl_de = 0;
+            // A named read built before its site had learned anything: the last ordinary object's shape word and own data slot the helper answered it from, which
+            // the generated code compares first (~0: nothing yet; no object has that word).
+            uint64_t ic_word = ~0ull; uint32_t ic_slot = 0;
             // The last object with a descriptor map this read found no entry for its name in (helper_rt_getnamed's desc_miss), and the map's version
             // and the sweep generation that answer held under.
             const Object* dm_obj = nullptr; uint64_t dm_epoch = 0, dm_gen = ~0ull;
