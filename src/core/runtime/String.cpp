@@ -572,6 +572,8 @@ bool String::jit_layout(JitLayout& out) {
         if (ptr != str.data() || size != str.size()) return false;
     }
     out.data_ptr_off = static_cast<uint32_t>(data_off);
+    static_assert(sizeof(s->utf16_len_) == 4);
+    out.u16len_off = static_cast<uint32_t>(reinterpret_cast<unsigned char*>(&s->utf16_len_) - buf);
     out.data_size_off = static_cast<uint32_t>(data_off + sizeof(char*));
     // The slice's flags, which share the cons flag's byte (else the slice form is not offered), and its fields.
     uint32_t slice_off = 0, tail_off = 0;

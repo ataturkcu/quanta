@@ -548,6 +548,7 @@ struct Config {
     bool unsigned_cmp = true;          // QUANTA_OPT_UNSIGNED_CMP=0: a comparison of two uint32 values stays a double comparison
     bool wrap_trees = true;            // QUANTA_OPT_WRAP_TREES=0: ToInt32 of a sum of sums of int32 values stays in doubles
     bool rt_own_inline = true;         // QUANTA_OPT_RT_OWN_INLINE=0: a named read left to the runtime reads no own slot in line
+    bool inline_str_length = true;     // QUANTA_OPT_INLINE_STR_LENGTH=0: a `.length` read left to the runtime calls the helper for a string too
     bool rt_ic = true;                 // QUANTA_OPT_RT_IC=0: a named read built before its site learned keeps no shape and slot of its own for the code to compare
     bool mega_scan = true;             // QUANTA_OPT_MEGA_SCAN: the shared call scan asks the mega table itself
     bool mega_calls = true;            // QUANTA_OPT_MEGA_CALLS=0: a call at a site with more callees than ways looks its thunk up the long way each time
@@ -875,6 +876,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_TRUNC")) c.truncate_arith = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_OWN_INLINE")) c.rt_own_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_IC")) c.rt_ic = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_INLINE_STR_LENGTH")) c.inline_str_length = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_CALLS")) c.mega_calls = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_SCAN")) c.mega_scan = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_STR_INDEX_UNITS")) c.str_index_units = std::atoi(e) != 0;
@@ -14614,6 +14616,43 @@ inline void Emitter::emit_node(int32_t id) {
             a_.mov_load(RAX, mem_idx(RDX, R11, 8, -static_cast<int32_t>(JitObjectLayout::kElementBase * sizeof(Value))));
             a_.jmp(*fast_done);
             a_.bind(slow);
+        }
+        // `s.length` of a string whose UTF-16 length is counted already (String::utf16_length's cache): read here, with no call. One not counted yet is the helper's.
+        if (n.aux == kRtGetNamed && n.a >= 0 && config().inline_str_length && reinterpret_cast<const JitCode::OptUnit::RtDesc*>(n.imm)->is_length) {
+            static const String::JitLayout* const slay = [] { static String::JitLayout l; return String::jit_layout(l) ? &l : nullptr; }();
+            if (slay && slay->u16len_off) {
+                Label& slow = new_label();
+                if (!fast_done) fast_done = &new_label();
+                const Reg o = use_g(n.a, RAX);
+                a_.mov(RDX, o);
+                a_.shr_imm(RDX, 48);
+                a_.cmp32_imm(RDX, 0x7FF4);
+                a_.jcc(CC_NE, slow);
+                a_.mov(RDX, o);
+                a_.shl_imm(RDX, 16);
+                a_.shr_imm(RDX, 16);
+                Label& uncounted = new_label();
+                Label& have = new_label();
+                a_.mov_load32(RCX, mem(RDX, static_cast<int32_t>(slay->u16len_off)));
+                a_.cmp32_imm(RCX, -1);
+                a_.jcc(CC_E, uncounted);
+                a_.bind(have);
+                a_.cvtsi2sd64(XMM15, RCX);
+                a_.movq_from_xmm(RAX, XMM15);
+                a_.jmp(*fast_done);
+                // (Not counted yet, a flat string known to be all single bytes: its byte count. Anything else, a rope or a string not looked at, is the helper's.)
+                a_.bind(uncounted);
+                a_.movzx8_load(RCX, mem(RDX, static_cast<int32_t>(slay->cons_off)));
+                a_.and32_imm(RCX, slay->cons_mask);
+                a_.jcc(CC_NE, slow);
+                a_.movzx8_load(RCX, mem(RDX, static_cast<int32_t>(slay->ascii_off)));
+                a_.and32_imm(RCX, slay->ascii_mask);
+                a_.cmp32_imm(RCX, slay->ascii_one);
+                a_.jcc(CC_NE, slow);
+                a_.mov_load(RCX, mem(RDX, static_cast<int32_t>(slay->data_size_off)));
+                a_.jmp(have);
+                a_.bind(slow);
+            }
         }
         // `ta.length` of a typed array this site has answered for (helper_rt_getnamed's typed answer, remembered in the desc): while the view has the shape and
         // prototype it had and neither epoch has moved, nothing stands in front of the prototype's length getter, which answers the view's own length.

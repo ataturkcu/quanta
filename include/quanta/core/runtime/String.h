@@ -330,6 +330,7 @@ public:
         uint8_t slice_mask = 0, tail_mask = 0;
         uint32_t slice_parent_off = 0, slice_offset_off = 0, slice_length_off = 0;
         bool slices = false;
+        uint32_t u16len_off = 0;          // the cached UTF-16 length (UINT32_MAX: not counted yet)
     };
     static bool jit_layout(JitLayout& out);
     // A flat cell holding the bytes of a then b, with the bytes in the cell's own allocation. A std::string that does
