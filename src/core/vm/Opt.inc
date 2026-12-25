@@ -548,6 +548,7 @@ struct Config {
     bool unsigned_cmp = true;          // QUANTA_OPT_UNSIGNED_CMP=0: a comparison of two uint32 values stays a double comparison
     bool wrap_trees = true;            // QUANTA_OPT_WRAP_TREES=0: ToInt32 of a sum of sums of int32 values stays in doubles
     bool rt_own_inline = true;         // QUANTA_OPT_RT_OWN_INLINE=0: a named read left to the runtime reads no own slot in line
+    bool native_front = true;          // QUANTA_OPT_NATIVE_FRONT=0: a plain call of a native goes through every check of the generic call first
     bool inline_str_length = true;     // QUANTA_OPT_INLINE_STR_LENGTH=0: a `.length` read left to the runtime calls the helper for a string too
     bool rt_ic = true;                 // QUANTA_OPT_RT_IC=0: a named read built before its site learned keeps no shape and slot of its own for the code to compare
     bool mega_scan = true;             // QUANTA_OPT_MEGA_SCAN: the shared call scan asks the mega table itself
@@ -876,6 +877,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_TRUNC")) c.truncate_arith = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_OWN_INLINE")) c.rt_own_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_IC")) c.rt_ic = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_NATIVE_FRONT")) c.native_front = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_STR_LENGTH")) c.inline_str_length = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_CALLS")) c.mega_calls = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_SCAN")) c.mega_scan = std::atoi(e) != 0;
@@ -8881,6 +8883,27 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
     const Value fv = std::bit_cast<Value>(fn_bits);
     if (!fv.is_function()) return kNotFn;
     uint64_t meta = argv[kCallFnMetaSlot];
+    // A plain call of a native that is not bound, with a receiver that is not a function (`re.exec(s)`, `s.replace(re, t)`): none of the forms below (bound
+    // natives, Function.prototype.call in its several disguises, a construct, a stackless JS body) can be this call, so the native is called straight away.
+    if (__builtin_expect(!(meta & 0x30), 1) && config().native_front) {
+        Function* nf = fv.as_function();
+        const Value th = std::bit_cast<Value>(this_bits);
+        if (nf->is_native() && !nf->bound() && !th.is_function()) {
+            Context& ctx = *f->ctx;
+            f->instr_pc = static_cast<uint32_t>(meta >> 8);
+            Value r;
+            try {
+                r = nf->call_register_args(ctx, std::span<const Value>(reinterpret_cast<const Value*>(argv), static_cast<uint32_t>(meta & 0x0F)), th);
+            } catch (...) {
+                g_pending_exc = std::current_exception();
+                return kRethrow;
+            }
+            if (__builtin_expect(ctx.has_exception(), 0)) { f->acc = Value(); return kThrew; }
+            Collector::safepoint();
+            const uint64_t bits = std::bit_cast<uint64_t>(r);
+            return bits >= kNotFn ? kNotFn - 1 : bits;
+        }
+    }
     // `Function.prototype.call.bind(native)(t, ...)` and `call.call(native, t, ...)` (an obfuscator's ways to call a method) of the two natives that answer
     // without a call (s.charCodeAt(i), String.fromCharCode(c)) for a string and a number: the answer, before any of the call's own work.
     // (The usual case first, from what the bound function was found to be the first time: one layer, the native's receiver and one argument.)
