@@ -18082,8 +18082,17 @@ struct CompileQueue {
     std::condition_variable work, done;
     std::deque<CompileJob*> q;
     bool started = false;
-    int running = 0;        // a job the thread has taken and not finished
+    int running = 0;        // jobs the threads have taken and not finished
 };
+// How many compile threads take jobs: two where the machine has four cores or more, so that one very large build (a 57 KB function of compiled C, three
+// hundred milliseconds of passes) does not hold up the small ones queued behind it, which run in the interpreter meanwhile (QUANTA_OPT_COMPILE_THREADS).
+inline int compile_thread_count() {
+    static const int n = [] {
+        if (const char* e = std::getenv("QUANTA_OPT_COMPILE_THREADS")) return std::clamp(std::atoi(e), 1, 4);
+        return std::thread::hardware_concurrency() >= 4 ? 2 : 1;
+    }();
+    return n;
+}
 inline CompileQueue& compile_queue() { static CompileQueue* q = new CompileQueue; return *q; }      // (never destroyed: the thread waits on it until the process ends)
 inline thread_local std::atomic<int> t_compiles_inflight{0};       // this JS thread's jobs queued or running
 // The JS thread's jobs, by (chunk, pc, native thunk).
@@ -18103,12 +18112,12 @@ inline void* compile_thread_main(void*) {
             Q.work.wait(lk, [&] { return !Q.q.empty(); });
             j = Q.q.front();
             Q.q.pop_front();
-            Q.running = 1;
+            Q.running++;
             if (!j->dispose) j->state.store(1, std::memory_order_relaxed);
         }
         if (j->dispose) {
             delete j;
-            { std::lock_guard<std::mutex> lk(Q.m); Q.running = 0; }
+            { std::lock_guard<std::mutex> lk(Q.m); Q.running--; }
             Q.done.notify_all();
             continue;
         }
@@ -18119,7 +18128,7 @@ inline void* compile_thread_main(void*) {
             std::atomic<int>* inflight = j->inflight;
             j->state.store(2, std::memory_order_release);      // (the job is the JS thread's from here)
             inflight->fetch_sub(1, std::memory_order_release);
-            Q.running = 0;
+            Q.running--;
         }
         Q.done.notify_all();
     }
@@ -18145,6 +18154,7 @@ inline bool compile_thread_start() {
     if (Q.started) return true;
     // (The passes recurse no deeper than the JS thread's build did, but that one has a large stack.)
     if (!platform::start_detached_thread(&compile_thread_main, size_t(64) << 20)) return false;
+    for (int k = 1; k < compile_thread_count(); k++) platform::start_detached_thread(&compile_thread_main, size_t(64) << 20);
     Q.started = true;
     Collector::quiesce_hook_ = &compile_quiesce;
     std::atexit(&compile_wait_all_at_exit);
