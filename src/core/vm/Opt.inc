@@ -4463,6 +4463,13 @@ inline bool Builder::native_by_rules(Function* fn, int32_t callee_node, Function
             const Value sl = sp.is_object() ? sp.as_object()->get_property("slice") : Value();
             if (sl.is_function() && sl.as_function() == fn) d->special = 4;
         }
+        if (name == "substring" && argc >= 1 && config().native_specials) {
+            Object* global = g_.frame->ctx->get_global_object();
+            const Value sc = global ? global->get_property("String") : Value();
+            const Value sp = sc.is_function() ? sc.as_function()->get_property("prototype") : Value();
+            const Value ss = sp.is_object() ? sp.as_object()->get_property("substring") : Value();
+            if (ss.is_function() && ss.as_function() == fn) d->special = 15;
+        }
         JitCode::OptUnit::NativeDesc* dp = d.get();
         g_.natives.push_back(std::move(d));
         if (pre) pre();
@@ -8494,9 +8501,9 @@ inline QUANTA_JIT_ABI uint64_t helper_call_native(VM::Frame* f, const JitCode::O
         Object* o = args[0].as_object();
         if (o->get_type() != Object::ObjectType::Proxy) return std::bit_cast<uint64_t>(Value(o->has_own_property(args[1].as_string()->str())));
     }
-    if (d->special == 4 && th.is_string() && args[0].is_number() && (d->argc == 1 || args[1].is_number() || args[1].is_undefined())) {
-        // str.slice(a[, b]) on a single-byte string: the same bounds the native computes, and the same result (a view of the string
-        // for a long range, a fresh flat string otherwise), without the call through the function object.
+    if ((d->special == 4 || d->special == 15) && th.is_string() && args[0].is_number() && (d->argc == 1 || args[1].is_number() || args[1].is_undefined())) {
+        // str.slice(a[, b]) and str.substring(a[, b]) (special 15) on a single-byte string: the same bounds the native computes, and the same result
+        // (a view of the string for a long range, a fresh flat string otherwise), without the call through the function object.
         String* self = th.as_string();
         if (self->is_ascii()) {
             const int len = static_cast<int>(self->utf16_length());
@@ -8508,8 +8515,15 @@ inline QUANTA_JIT_ABI uint64_t helper_call_native(VM::Frame* f, const JitCode::O
             };
             int start = to_int(args[0].as_number());
             int end = (d->argc == 2 && !args[1].is_undefined()) ? to_int(args[1].as_number()) : len;
-            start = start < 0 ? std::max(len + start, 0) : std::min(start, len);
-            end = end < 0 ? std::max(len + end, 0) : std::min(end, len);
+            if (d->special == 15) {
+                // (substring clamps both ends to the string and takes them in either order)
+                start = std::min(std::max(start, 0), len);
+                end = std::min(std::max(end, 0), len);
+                if (start > end) std::swap(start, end);
+            } else {
+                start = start < 0 ? std::max(len + start, 0) : std::min(start, len);
+                end = end < 0 ? std::max(len + end, 0) : std::min(end, len);
+            }
             String* out;
             if (start >= end) {
                 out = String::make_flat("", 0);
