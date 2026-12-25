@@ -494,6 +494,8 @@ struct Config {
     bool global_const = true;         // QUANTA_OPT_GLOBAL_CONST=0: a global on the object that nothing has changed is read from its slot instead of being the value it holds (Object::fold_global_slot)
     bool const_props = true;          // QUANTA_OPT_CONST_PROPS=0: an own property of an object the unit knows (a global function's static) is read from its slot instead of being the value it holds
     bool global_split = true;         // QUANTA_OPT_GLOBAL_SPLIT=0: a global on the object read through its cache entry, instead of guards a region shares and a slot read
+    bool poly_sets_miss = true;       // QUANTA_OPT_POLY_SETS_MISS=0: only a polymorphic read that leaves for any other shape vouches for the next one
+    bool poly_sets = true;            // QUANTA_OPT_POLY_SETS=0: a polymorphic read after another of the same object still tests the shape
     bool cse_merge = true;            // QUANTA_OPT_CSE_MERGE=0: blocks where paths meet start with nothing known, and polymorphic reads stay so after a shape guard
     uint32_t poly_retries = 2;        // QUANTA_OPT_POLY_RETRIES: builds made again for a polymorphic load that met a new receiver shape before the site is made generic
     bool soft_env_store = true;       // QUANTA_OPT_SOFT_ENV_STORE=0: a store into the running scope that misses its slot leaves the unit instead of storing by name
@@ -855,6 +857,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_FRONT")) c.mega_front = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_WRAP_TREES")) c.wrap_trees = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_UNSIGNED_CMP")) c.unsigned_cmp = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_POLY_SETS")) c.poly_sets = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_POLY_SETS_MISS")) c.poly_sets_miss = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TRUNC")) c.truncate_arith = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_OWN_INLINE")) c.rt_own_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_CALLS")) c.mega_calls = std::atoi(e) != 0;
@@ -8074,7 +8078,21 @@ inline void Builder::cse() {
     std::unordered_map<int32_t, std::pair<uint64_t, uint64_t>> known_shape;
     // The guard epoch each prototype-polymorphic read was made under (what its shape test still says, while that epoch holds).
     std::unordered_map<int32_t, uint64_t> proto_poly_epoch;
-    struct Frame2 { int32_t blk; size_t kid; std::vector<Key> added; std::vector<std::pair<int32_t, std::pair<uint64_t, uint64_t>>> shapes; };
+    // The few shapes a polymorphic read or store (with no road but leaving for any other) has left an object with, and under which guard epoch: a later
+    // polymorphic read of it that finds the property in the same slot for every one of them is a plain slot read. (An index into shape_sets.)
+    // src: a read that serves any other shape through the runtime (Poly::miss), which leaves instead from the first time a later read relies on its shapes.
+    struct ShapeSet { uint8_t n = 0; uint64_t word[4] = {}; int32_t src = -1; };
+    std::vector<ShapeSet> shape_sets;
+    std::unordered_map<int32_t, std::pair<int32_t, uint64_t>> known_set;
+    // A polymorphic store whose every case writes a slot the object has: it changes no shape, prototype or descriptor.
+    auto own_slot_store = [&](const Node& nd) {
+        if (nd.op != K::StorePoly || !config().poly_sets) return false;
+        const Graph::StorePolyDesc& sp = g_.store_polys[nd.aux];
+        for (uint8_t k = 0; k < sp.n; k++) if (sp.kind[k] != 0) return false;
+        return sp.n > 0;
+    };
+    struct Frame2 { int32_t blk; size_t kid; std::vector<Key> added; std::vector<std::pair<int32_t, std::pair<uint64_t, uint64_t>>> shapes;
+                    std::vector<std::pair<int32_t, std::pair<int32_t, uint64_t>>> sets; };
     std::vector<Frame2> stack;
     auto enter = [&](int32_t blk) {
         // Epochs at the start of the block.
@@ -8101,8 +8119,13 @@ inline void Builder::cse() {
             if (!(br & 32)) fepoch = end_fepoch[d];
             if (!(br & 64)) yepoch = end_yepoch[d];
         }
-        stack.push_back({blk, 0, {}, {}});
+        stack.push_back({blk, 0, {}, {}, {}});
         Frame2& fr = stack.back();
+        auto note_set = [&](int32_t obj, int32_t si, uint64_t ep) {
+            auto it = known_set.find(obj);
+            fr.sets.push_back({obj, it == known_set.end() ? std::pair<int32_t, uint64_t>{-1, 0} : it->second});
+            known_set[obj] = {si, ep};
+        };
         auto note_shape = [&](int32_t obj, uint64_t word, uint64_t ep) {
             auto it = known_shape.find(obj);
             fr.shapes.push_back({obj, it == known_shape.end() ? std::pair<uint64_t, uint64_t>{0, 0} : it->second});
@@ -8154,6 +8177,27 @@ inline void Builder::cse() {
                     const Graph::Poly& p = g_.polys[nd.aux];
                     for (uint8_t k = 0; k < p.n; k++)
                         if (p.word[k] == it->second.first) { nd.op = K::LoadSlot; nd.aux = p.slot[k]; nd.state = -1; nd.imm = 0; late_slots_ = true; break; }
+                }
+            }
+            // A polymorphic read of an object an earlier polymorphic access left with one of a few shapes, each of which has the property in the same slot.
+            if (nd.op == K::LoadPoly && config().cse_merge && config().poly_sets) {
+                auto it = known_set.find(nd.a);
+                if (it != known_set.end() && it->second.second == gepoch && it->second.first >= 0) {
+                    const ShapeSet& s = shape_sets[it->second.first];
+                    const Graph::Poly& p = g_.polys[nd.aux];
+                    int64_t slot = -1;
+                    bool ok = s.n > 0;
+                    for (uint8_t i = 0; i < s.n && ok; i++) {
+                        int64_t here = -1;
+                        for (uint8_t k = 0; k < p.n; k++) if (p.word[k] == s.word[i]) { here = p.slot[k]; break; }
+                        if (here < 0 || (slot >= 0 && here != slot)) ok = false;
+                        slot = here;
+                    }
+                    if (ok && slot >= 0 && s.src >= 0 && (g_.n[s.src].dead || g_.n[s.src].op != K::LoadPoly)) ok = false;
+                    if (ok && slot >= 0) {
+                        if (s.src >= 0) g_.polys[g_.n[s.src].aux].miss = nullptr;
+                        nd.op = K::LoadSlot; nd.aux = static_cast<uint32_t>(slot); nd.state = -1; nd.imm = 0; late_slots_ = true;
+                    }
                 }
             }
             // A function check of a constant the check passes for: nothing to check.
@@ -8226,7 +8270,8 @@ inline void Builder::cse() {
                 if (nd.op == K::CheckShape && nd.aux == 0) note_shape(nd.a, nd.imm, gepoch);
             }
             if (nd.op == K::LoadProtoPoly && !nd.dead) proto_poly_epoch[id] = gepoch;
-            if (nd.op == K::StoreTrans || nd.op == K::StorePoly) note_shape(nd.a, 0, 0);
+            if (nd.op == K::StoreTrans || (nd.op == K::StorePoly && !own_slot_store(nd))) note_shape(nd.a, 0, 0);
+            if (nd.op == K::StoreTrans || nd.op == K::StorePoly) note_set(nd.a, -1, 0);      // (a store that adds the property notes the shapes it moves to below)
             if (slot_alias && (nd.op == K::StoreSlot || nd.op == K::StoreTrans)) {
                 // The reads of this index are forgotten (of any object: two may be the same one); the other indexes are not touched. (A key a dominating block
                 // made is forgotten for its other children as well: what they miss is a read made again, not a wrong one.)
@@ -8244,6 +8289,7 @@ inline void Builder::cse() {
                 }
             }
             const K eop = effect_op(nd);
+            const bool own_store = own_slot_store(nd);
             if (slot_alias) {
                 if (breaks_fields(eop)) fepoch = next_epoch++;
                 if (breaks_bfly(eop)) yepoch = next_epoch++;
@@ -8256,9 +8302,28 @@ inline void Builder::cse() {
                     env_reads.erase(eit);
                 }
             } else if (breaks_bindings(eop)) bepoch = next_epoch++;
-            if (breaks_guards(eop)) gepoch = next_epoch++;
+            if (breaks_guards(eop) && !own_store) gepoch = next_epoch++;
             if (breaks_globals(eop)) oepoch = next_epoch++;
-            if (breaks_epochs(eop)) pepoch = next_epoch++;
+            if (breaks_epochs(eop) && !own_store) pepoch = next_epoch++;
+            // What shapes the access leaves the object with (it leaves the unit for any other): the shapes it tests, or for a store that adds the property,
+            // the shapes it moves the object to.
+            if (config().poly_sets && !nd.dead && (nd.op == K::LoadPoly || nd.op == K::StorePoly) && nd.a >= 0) {
+                ShapeSet s;
+                bool ok = true;
+                if (nd.op == K::LoadPoly) {
+                    const Graph::Poly& p = g_.polys[nd.aux];
+                    if (p.miss) { if (config().poly_sets_miss) s.src = id; else ok = false; }
+                    for (uint8_t k = 0; k < p.n && ok; k++) s.word[s.n++] = p.word[k];
+                } else {
+                    const Graph::StorePolyDesc& sp = g_.store_polys[nd.aux];
+                    for (uint8_t k = 0; k < sp.n; k++)
+                        s.word[s.n++] = sp.kind[k] == 0 ? sp.word[k] : (sp.to[k] | static_cast<uint64_t>(Object::ObjectType::Ordinary));
+                }
+                if (ok && s.n) {
+                    shape_sets.push_back(s);
+                    note_set(nd.a, static_cast<int32_t>(shape_sets.size() - 1), gepoch);
+                }
+            }
         }
         end_epoch[blk] = epoch;
         end_oepoch[blk] = oepoch;
@@ -8280,6 +8345,10 @@ inline void Builder::cse() {
                 for (auto it = fr.shapes.rbegin(); it != fr.shapes.rend(); ++it) {
                     if (it->second.first || it->second.second) known_shape[it->first] = it->second;
                     else known_shape.erase(it->first);
+                }
+                for (auto it = fr.sets.rbegin(); it != fr.sets.rend(); ++it) {
+                    if (it->second.first >= 0) known_set[it->first] = it->second;
+                    else known_set.erase(it->first);
                 }
                 stack.pop_back();
             }
