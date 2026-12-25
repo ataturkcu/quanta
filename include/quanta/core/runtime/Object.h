@@ -2098,6 +2098,7 @@ public:
     static Function* make_plain_closure(class Context& ctx, const struct ClosureTemplate& tpl, class Environment* env,
                                         bool ctx_is_borrowed, const Value* inlined_this = nullptr);
     static bool maker_has_private_brands();
+    static Function* make_self_named_closure(class Context& ctx, const struct ClosureTemplate& tpl, class Environment* env, bool ctx_is_borrowed);
     static Function* make_plain_arrow(class Context& ctx, const struct ClosureTemplate& tpl, class Environment* env, bool ctx_is_borrowed,
                                       const Value* inlined_this);
     // Whether any function has been given private names: until one has, no closure can inherit them from its maker.
