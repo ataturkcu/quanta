@@ -4114,6 +4114,8 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
         // A chunk that keeps being wrong about numbers is made cautious. (Only failures a cautious unit would not have had count: a shape or a callee that changed says nothing of numbers.)
         if (learned && (int_guard || !std::strcmp(kind, "CheckNum") || !std::strcmp(kind, "LoadLookup") || !std::strcmp(kind, "CheckDense")) &&
             ++av.soft_fails >= (big_unit && opt::config().wide_soft ? 1u : opt::config().soft_after) && chunk.code.size() >= opt::config().soft_bytes) av.soft = true;
+        if (learned && (int_guard || !std::strcmp(kind, "CheckNum")) &&
+            ++av.soft_num_fails >= (big_unit && opt::config().wide_soft ? 1u : opt::config().soft_after) && chunk.code.size() >= opt::config().soft_bytes) av.soft_num = true;
         // A unit whose graph was built before the chunk learned something (a compile on the compile thread while another unit of the chunk failed and taught it) fails
         // on what the chunk already knows: it is built again, with the lesson, rather than left to fail at every entry.
         if (!learned && !opt::config().stress && opt::config().stale_units && ui >= 0 && static_cast<size_t>(ui) < jc->opt_units.size() &&

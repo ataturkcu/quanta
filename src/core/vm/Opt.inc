@@ -408,6 +408,8 @@ struct Avoid {
     // a key is a number where nothing says so) are not made again. Learning them site by site takes a rebuild each.
     bool soft = false;
     uint32_t soft_fails = 0;
+    bool soft_num = false;                            // made cautious by failures about numbers (soft is any cautious unit: about elements too)
+    uint32_t soft_num_fails = 0;
     std::set<uint32_t> nonarrow;                      // pcs of arithmetic (and loop headers) whose int32 speculation failed: kept as doubles
     std::set<std::pair<uint32_t, uint32_t>> phis;     // (loop header pc, variable)
     std::set<uint32_t> phis_all;                      // loop headers where a second variable was not the number it was taken for: none of their phis is one
@@ -559,6 +561,7 @@ struct Config {
     bool native_specials = true;       // QUANTA_OPT_NATIVE_SPECIALS=0: fromCharCode, String indexOf and isNaN always call the native
     bool unwrap_bound_call = true;     // QUANTA_OPT_UNWRAP_BOUND_CALL=0: a bound Function.prototype.call is called as the native
     size_t wide_learn_bytes = 131072;  // QUANTA_OPT_WIDE_LEARN_BYTES (0: off): a unit of this much code that dies learns wide (all of the loop's variables, caution about numbers)
+    bool soft_split = true;            // QUANTA_OPT_SOFT_SPLIT=0: a chunk made cautious by element or lookup guards gives up int32 speculation too
     bool wide_soft = false;            // QUANTA_OPT_WIDE_SOFT=1: such a unit's chunk is made cautious about numbers at its first failure about one
     bool env_alias = true;             // QUANTA_OPT_ENV_ALIAS=0: a store to an environment slot forgets every read of an environment slot, not only those of its binding's name
     bool typed_relearn = true;         // QUANTA_OPT_TYPED_RELEARN=0: an element access whose dense-array guard failed stays the generic one, even where the site has met a typed array since
@@ -876,6 +879,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_BOUND_NATIVES")) c.bound_natives = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_WIDE_LEARN_BYTES")) c.wide_learn_bytes = static_cast<size_t>(std::atoll(e));
         if (const char* e = std::getenv("QUANTA_OPT_WIDE_SOFT")) c.wide_soft = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_SOFT_SPLIT")) c.soft_split = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_KEYED_SEEN")) c.soft_keyed_seen = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PARSEINT_NUM")) c.parseint_num = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_DESC_MISS_READ")) c.desc_miss_read = std::atoi(e) != 0;
@@ -1429,6 +1433,8 @@ private:
     bool generic_op(const Insn& in);
     bool avoided(uint32_t pc) const { return avoid_ && avoid_->pcs.count(pc); }
     bool soft() const { return avoid_ && avoid_->soft; }
+    // Cautious about numbers: no int32 speculation. A chunk made cautious by its element or lookup guards alone keeps it (QUANTA_OPT_SOFT_SPLIT=0: any cautious unit).
+    bool soft_num() const { return avoid_ && avoid_->soft && (!config().soft_split || avoid_->soft_num); }
     // Whether the arithmetic at `pc` of the function being translated has left the int32 range before.
     bool kept_double(uint32_t pc) const {
         if (!avoid_) return false;
@@ -2346,7 +2352,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         const K k = op == Op::Add ? K::AddF : op == Op::Sub ? K::SubF : op == Op::Mul ? K::MulF : op == Op::Mod ? K::ModF : K::DivF;
         // Add, subtract and multiply carry the frame state of this instruction: narrow_integers may turn them into int32 operations that leave the unit when the
         // result leaves the int32 range (the state is dropped from those that stay doubles). aux: the pc, which the avoid table is asked about.
-        if (config().int32 && !soft() && (k == K::AddF || k == K::SubF || k == K::MulF) && !kept_double(in.pc)) {
+        if (config().int32 && !soft_num() && (k == K::AddF || k == K::SubF || k == K::MulF) && !kept_double(in.pc)) {
             set(acc(), guarded(k, Rep::F64, a, b, in.pc));
             return true;
         }
@@ -2508,7 +2514,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         if (!numeric_value(value(acc()))) return false;
         const int32_t a = num(value(acc()));
         const int32_t one = const_of(Value(1.0));
-        if (config().int32 && !soft() && !kept_double(in.pc)) {
+        if (config().int32 && !soft_num() && !kept_double(in.pc)) {
             set(acc(), guarded(op == Op::Inc ? K::AddF : K::SubF, Rep::F64, a, one, in.pc));      // (see Add)
             return true;
         }
@@ -6551,7 +6557,7 @@ inline void Builder::unsigned_compares() {
 }
 
 inline void Builder::narrow_integers() {
-    if (soft()) return;   // (its overflow checks are speculation too)
+    if (soft_num()) return;   // (its overflow checks are speculation too)
     if (!config().int32) return;
     const size_t nn = g_.n.size();
     std::vector<uint8_t> isint(nn, 0), tentative(nn, 0), viaint(nn, 0);
