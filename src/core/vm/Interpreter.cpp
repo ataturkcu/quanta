@@ -20,6 +20,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
+#include <thread>
 #include <functional>
 #include <unordered_map>
 #include "JitPlatform.h"
