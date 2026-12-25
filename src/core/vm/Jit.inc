@@ -389,7 +389,10 @@ inline void print() {
     std::fprintf(stderr, "[prof] samples=%u in generated code=%u (%.1f%%) idle=%u\n", g_total, g_total_jit, g_total ? 100.0 * g_total_jit / g_total : 0.0, g_idle);
     for (size_t i = 0; i < order.size() && i < 30; i++) {
         const Slot& sl = *order[i];
-        const FunctionExecutable* pe = sl.fn->get_executable().get();
+        // (a function sampled early can have been collected since: its state is read only from a cell that is still a live object at that address)
+        const Heap::ProbeResult live = Heap::exact_cell(sl.fn);
+        const bool alive = live.cell == sl.fn && live.kind == CellKind::Object && static_cast<const Object*>(live.cell)->get_type() == Object::ObjectType::Function;
+        const FunctionExecutable* pe = alive ? sl.fn->get_executable().get() : nullptr;
         const BytecodeChunk* lc = pe ? pe->bytecode_chunk.get() : nullptr;
         std::fprintf(stderr, "[prof] %5.1f%%  jit=%-6u interp=%-6u  %4u bytes  entry=%d(now %d calls %u verdict %u jit_state %u units %zu)  chunk=%p  %s\n", g_total ? 100.0 * (sl.jit + sl.interp) / g_total : 0.0,
                      sl.jit, sl.interp, sl.bytes, sl.entry, lc ? int(lc->opt_entry) : -1, lc ? unsigned(lc->opt_calls) : 0u, lc ? unsigned(lc->inline_state) : 0u, lc ? unsigned(lc->jit_state) : 0u,
