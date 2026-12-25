@@ -1669,6 +1669,11 @@ void note_watched_write(const Object* target, const std::string& key) {
         if (realm->regexp_proto_intact && realm->watched_regexp_ctor && target == realm->watched_regexp_ctor && key == Symbol::SPECIES) realm->regexp_proto_intact = false;
         // Promise.prototype.constructor (species_constructor's first read) or
         // Promise[Symbol.species] (its second, an accessor call) redefined.
+        if (realm->array_species_intact &&
+            ((target == realm->array_proto && key == "constructor") ||
+             (target == realm->watched_array_ctor && key == Symbol::SPECIES))) {
+            realm->array_species_intact = false;
+        }
         if (realm->promise_species_intact &&
             ((target == realm->watched_promise_proto && key == "constructor") ||
              (target == realm->watched_promise_ctor && key == Symbol::SPECIES))) {
@@ -1827,6 +1832,15 @@ void Object::watch_promise_species(Object* promise_ctor, Object* promise_proto) 
     watch_filter_add(promise_proto);
 }
 
+bool Object::array_species_protector_intact() { return current_realm().array_species_intact; }
+void Object::watch_array_species(Object* array_ctor) {
+    Realm& realm = current_realm();
+    realm.watched_array_ctor = array_ctor;
+    realm.array_species_intact = array_ctor != nullptr && realm.array_proto != nullptr;
+    watch_filter_add(array_ctor);
+    watch_filter_add(realm.array_proto);
+}
+
 void Object::rebuild_protector_filter() {
     for (uint64_t& word : g_watch_filter) word = 0;
     for (Engine* engine : Engine::all_engines()) {
@@ -1837,6 +1851,8 @@ void Object::rebuild_protector_filter() {
         watch_filter_add(realm->watched_regexp_proto);
         watch_filter_add(realm->watched_promise_proto);
         watch_filter_add(realm->watched_promise_ctor);
+        watch_filter_add(realm->watched_array_ctor);
+        watch_filter_add(realm->array_proto);
     }
 }
 
@@ -2692,6 +2708,26 @@ bool Object::store_dense_element(uint32_t index, const Value& value) {
         if (__builtin_expect(used_as_prototype(), 0)) note_prototype_changed();
     }
     *element_ptr(index) = value;
+    return true;
+}
+
+bool Object::splice_dense(uint32_t start, uint32_t del, const Value* items, uint32_t ins) {
+    if (!has_only_dense_elements() || !has_plain_array_length()) return false;
+    const uint32_t n = elements_length();
+    if (start > n || del > n - start) return false;
+    const uint32_t m = n - del + ins;
+    const uint32_t tail = n - start - del;
+    if (m > n) ensure_elements_capacity(m);
+    if (__builtin_expect(used_as_prototype(), 0)) note_prototype_changed();   // (the indices it lends change)
+    Collector::write_barrier(this);
+    if (ins != del && tail)
+        std::memmove(element_ptr(start + ins + tail - 1), element_ptr(start + del + tail - 1), static_cast<size_t>(tail) * sizeof(Value));
+    for (uint32_t k = 0; k < ins; k++) *element_ptr(start + k) = items[k];
+    if (m < n) for (uint32_t i = m; i < n; i++) *element_ptr(i) = Value();   // (what falls off the end holds nothing the collector should keep)
+    ButterflyExtras& header = ensure_butterfly_extras();
+    header.elements_length = m;
+    header.array_length = m;
+    mark_dense_verified();
     return true;
 }
 

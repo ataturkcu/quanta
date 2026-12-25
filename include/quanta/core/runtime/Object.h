@@ -205,6 +205,8 @@ public:
     static Object* watched_promise_prototype();
     static Object* watched_promise_constructor();
     static void watch_promise_species(Object* promise_ctor, Object* promise_proto);
+    static bool array_species_protector_intact();
+    static void watch_array_species(Object* array_ctor);
     // Same idea for `instanceof`: true while nothing anywhere has its own
     // Symbol.hasInstance, which is what lets `instanceof` skip resolving and
     // calling Function.prototype[Symbol.hasInstance] and run its algorithm
@@ -904,6 +906,10 @@ public:
     // The elements of an array that has just been made with room for them (ObjectFactory::create_array_with_room, then set_length and reserve_elements of the
     // same count): all `count` of them at once, with the length and the element count moved a single time, where store_dense_element does both for each.
     void fill_new_array(const Value* values, uint32_t count);
+    // The in-place half of a splice of a dense array (has_only_dense_elements, so its length is its element count) whose length carries no attribute: `del`
+    // elements from `start` are replaced with the `ins` items, the tail moved once, and the array stays known dense. The caller has checked, for growth,
+    // that the array may grow (extensible, no index on its prototype chain). Returns false, having touched nothing, when the array is not such an array.
+    bool splice_dense(uint32_t start, uint32_t del, const Value* items, uint32_t ins);
     // Room for `count` elements without giving any of them a value, for a
     // caller about to append that many one at a time.
     void reserve_elements(uint32_t count) { ensure_elements_capacity(count); }
