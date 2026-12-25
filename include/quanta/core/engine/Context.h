@@ -1319,6 +1319,11 @@ public:
         return type_ != Type::Object && !slots_.overflow && !slots_.inline_entries[0].key &&
                n <= SlotMap::kInlineCapacity + slots_.ext_capacity;
     }
+    // How many entries a fresh environment (as above) can lay down by index: every one it was given room for, which for a scope of more names than a slot
+    // operand can name is SlotMap::kMaxReservedSlots. 0 when it is not fresh.
+    size_t fresh_room() const {
+        return type_ != Type::Object && !slots_.overflow && !slots_.inline_entries[0].key ? SlotMap::kInlineCapacity + slots_.ext_capacity : 0;
+    }
     // Binds `key` in entry `index` with no lookup. Only on an environment fresh_with_room says
     // yes to, with distinct keys; no write barrier, since an environment nothing has traced
     // yet needs none (see Collector::write_barrier_env).

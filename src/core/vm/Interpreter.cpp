@@ -3365,6 +3365,8 @@ inline bool super_frame_ok(const FunctionExecutable& exe, const BytecodeChunk& c
     return v;
 }
 
+static const bool g_env_partial_seed = !std::getenv("QUANTA_ENV_PARTIAL_SEED") || std::getenv("QUANTA_ENV_PARTIAL_SEED")[0] != '0';
+
 // The caches an instance of a shared chunk keeps for itself -- see run_with_regs. Out of line:
 // only a chunk that reads a global/closure name or a private name needs them.
 [[gnu::noinline]] void inline_instance_caches(const BytecodeChunk& chunk, Function* fn,
@@ -12299,6 +12301,31 @@ template <bool Fast>
                     if (se.flags & 2) slot.const_binding = true;
                 }
                 env->seed_binding(at++, se.key, slot);
+            }
+            env->stamp_layout(chunk.env->layout_id);
+        } else if (chunk.env->env_seed_ok && chunk.env->env_seed_plan.size() > Environment::SlotMap::kMaxReservedSlots && g_env_partial_seed &&
+                   env->fresh_room() == Environment::SlotMap::kMaxReservedSlots) {
+            // A scope of more names than a slot operand can name (an asm.js module's, of hundreds of functions and variables): the entries it has room for laid
+            // down by index as above, the rest bound by name with the same flags, which is where they would be anyway. The layout then holds for every entry an
+            // operand can name, and the optimizing tier can test it once instead of a key and flags at every read and write of the scope.
+            const auto& plan = chunk.env->env_seed_plan;
+            const size_t room = Environment::SlotMap::kMaxReservedSlots;
+            for (size_t at = 0; at < plan.size(); at++) {
+                const auto& se = plan[at];
+                Environment::BindingSlot slot{Value(), true, true, false};
+                if (se.param_index >= 0) {
+                    if (static_cast<size_t>(se.param_index) < args.size()) slot.value = args[se.param_index];
+                } else {
+                    slot.mutable_flag = (se.flags & 2) == 0;
+                    slot.initialized = (se.flags & 1) == 0;
+                    if (se.flags & 2) slot.const_binding = true;
+                }
+                if (at < room) { env->seed_binding(at, se.key, slot); continue; }
+                if (slot.initialized) env->create_binding_interned(se.key, slot.value, slot.mutable_flag);
+                else {
+                    env->create_uninitialized_binding_interned(se.key, slot.mutable_flag);
+                    if (slot.const_binding) env->mark_const_binding(*se.key);
+                }
             }
             env->stamp_layout(chunk.env->layout_id);
         } else if (chunk.env_params_tdz) {
