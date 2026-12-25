@@ -533,6 +533,7 @@ struct Config {
     uint32_t thunk_insns = 3000;       // a native thunk's own callee (the whole of the unit: no larger than the callee's own unit would be)
     bool inline_new = true;            // QUANTA_OPT_INLINE_NEW=0: `new F` always calls helper_new_object
     bool inline_instanceof = true;     // QUANTA_OPT_INSTANCEOF=0: `instanceof` always calls the runtime
+    bool instanceof_prim = true;       // QUANTA_OPT_INSTANCEOF_PRIM=0: `x instanceof F` of a primitive x calls the runtime
     bool instanceof_bool = true;       // QUANTA_OPT_INSTANCEOF_BOOL=0: the result of `instanceof` is kept as a tagged value
     bool inline_apply = true;          // QUANTA_OPT_INLINE_APPLY=0: `f.apply(this, arguments)` in an inlined callee is not inlined
     bool strict_any = true;            // QUANTA_OPT_STRICT_ANY=0: `===` assumes numbers unless one side is undefined, null or a boolean
@@ -950,6 +951,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF")) c.inline_instanceof = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_BARRIER")) c.fresh_barrier = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF_BOOL")) c.instanceof_bool = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF_PRIM")) c.instanceof_prim = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_APPLY")) c.inline_apply = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_STRICT_ANY")) c.strict_any = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_NEW")) c.inline_new = e[0] != '0';
@@ -14316,13 +14318,24 @@ inline void Emitter::emit_node(int32_t id) {
                 Label& no = new_label();
                 fast_done = &new_label();
                 const Reg l = use_g(n.a, RAX);
-                a_.mov(RCX, l);
-                a_.shr_imm(RCX, 48);
-                a_.cmp32_imm(RCX, kTopObject);
-                a_.jcc(CC_NE, slow);
                 a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Object::has_instance_broken_anywhere_addr()));
                 a_.cmp8_mem_imm(mem(R11), 0);
                 a_.jcc(CC_NE, slow);
+                a_.mov(RCX, l);
+                a_.shr_imm(RCX, 48);
+                if (config().instanceof_prim) {
+                    // A primitive is an instance of nothing (OrdinaryHasInstance asks nothing of F for one): false, with no call. A function goes the generic way.
+                    Label& is_obj = new_label();
+                    a_.cmp32_imm(RCX, kTopObject);
+                    a_.jcc(CC_E, is_obj);
+                    a_.cmp32_imm(RCX, kTopFunction);
+                    a_.jcc(CC_E, slow);
+                    a_.jmp(no);
+                    a_.bind(is_obj);
+                } else {
+                    a_.cmp32_imm(RCX, kTopObject);
+                    a_.jcc(CC_NE, slow);
+                }
                 a_.mov_imm64(R11, reinterpret_cast<uint64_t>(fv.as_function()));
                 a_.mov_load(R11, mem(R11, static_cast<int32_t>(JitObjectLayout::function_prototype())));
                 a_.test(R11, R11);
