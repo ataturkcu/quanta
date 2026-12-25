@@ -6329,6 +6329,26 @@ inline void Builder::hoist_invariants() {
             return true;
         };
         // Candidates, in the order the blocks come, so that what one takes from another has been moved already.
+        // The objects the loop's live checks are about (the views CheckTyped vouches for; the arrays and functions a check of a value that changes in the loop
+        // is about), gathered when next asked: each candidate below asked by walking every node of the loop. A hoisted node makes them stale.
+        std::vector<int32_t> typed_objs, dense_objs, fn_objs;
+        bool checks_stale = true;
+        auto gather_checks = [&]() {
+            checks_stale = false;
+            typed_objs.clear(); dense_objs.clear(); fn_objs.clear();
+            for (int32_t b2 : L.body)
+                for (int32_t id2 : g_.b[b2].nodes) {
+                    const Node& g2 = g_.n[id2];
+                    if (g2.dead) continue;
+                    if (g2.op == K::CheckTyped) typed_objs.push_back(resolve(g2.a));
+                    else if ((g2.op == K::CheckDense || g2.op == K::CheckDenseSt) && !invariant(g2.a)) dense_objs.push_back(resolve(g2.a));
+                    else if (g2.op == K::CheckFn && !invariant(g2.a)) fn_objs.push_back(resolve(g2.a));
+                }
+        };
+        auto checked = [&](const std::vector<int32_t>& objs, int32_t x) {
+            if (checks_stale) gather_checks();
+            return std::find(objs.begin(), objs.end(), resolve(x)) != objs.end();
+        };
         std::vector<int32_t> order(g_.rpo.begin(), g_.rpo.end());
         // A loop that calls out: a view's checks leave it all the same, and each leaves behind a check that no buffer was detached since (a patched no-op), which
         // is all a call can change of what they vouch for; then the view's data leaves too (its own rule below: once no full check of the view is left in the loop).
@@ -6364,44 +6384,24 @@ inline void Builder::hoist_invariants() {
                 }
                 case K::TypedData: case K::TypedLen:
                     // Only with the check that vouches for the view leaving the loop with it (it comes first, in the same block, and its operand is the same).
-                    movable = true;
-                    for (int32_t b2 : L.body)
-                        for (int32_t id2 : g_.b[b2].nodes) {
-                            const Node& g2 = g_.n[id2];
-                            if (!g2.dead && g2.op == K::CheckTyped && resolve(g2.a) == resolve(nd.a)) movable = false;
-                        }
+                    movable = !checked(typed_objs, nd.a);
                     cls = 1; break;
                 case K::LoadElem: {
                     // An element of an array nothing in the loop writes to: only with the array's own guards leaving the loop with it (the load reads the storage they vouch for).
-                    movable = !slot_store && !elem_store && (config().hoist_mask & 1);
-                    for (int32_t b2 : L.body)
-                        for (int32_t id2 : g_.b[b2].nodes) {
-                            const Node& g2 = g_.n[id2];
-                            if (!g2.dead && (g2.op == K::CheckDense || g2.op == K::CheckDenseSt) && resolve(g2.a) == resolve(nd.a) && !invariant(g2.a)) movable = false;
-                        }
+                    movable = !slot_store && !elem_store && (config().hoist_mask & 1) && !checked(dense_objs, nd.a);
                     guard = true; cls = 4; break;
                 }
                 case K::CheckNum: case K::CheckI32: case K::NonNegI32: case K::ToIndex: case K::ToI32: case K::EnvHop: case K::CheckEnvLayout: case K::RootEnv:
                     movable = true; guard = true; cls = 2; break;
                 case K::FnEnv:
                     // (The scope a function closed over: only with the checks that the value is that function leaving the loop with it, as for a load through it.)
-                    movable = true; guard = true; cls = 2;
-                    for (int32_t b2 : L.body)
-                        for (int32_t id2 : g_.b[b2].nodes) {
-                            const Node& g2 = g_.n[id2];
-                            if (!g2.dead && g2.op == K::CheckFn && resolve(g2.a) == resolve(nd.a) && !invariant(g2.a)) movable = false;
-                        }
+                    movable = !checked(fn_objs, nd.a); guard = true; cls = 2;
                     break;
                 case K::LoadEnv:
                     movable = !env_store || (config().hoist_env_by_name && !env_store_other &&
                                              std::find(env_store_names.begin(), env_store_names.end(), nd.imm) == env_store_names.end());
                     // A load through a function's own scope chain: only with the checks that the value is that function leaving the loop with it.
-                    if (nd.a >= 0)
-                        for (int32_t b2 : L.body)
-                            for (int32_t id2 : g_.b[b2].nodes) {
-                                const Node& g2 = g_.n[id2];
-                                if (!g2.dead && g2.op == K::CheckFn && resolve(g2.a) == resolve(nd.a) && !invariant(g2.a)) movable = false;
-                            }
+                    if (nd.a >= 0 && checked(fn_objs, nd.a)) movable = false;
                     cls = 4; break;
                 case K::LoadReg: movable = !reg_store; cls = 4; break;
                 case K::LoadThis: movable = true; guard = true; cls = 4; break;
@@ -6493,6 +6493,7 @@ inline void Builder::hoist_invariants() {
                     g_.n[id].dead = true;
                 }
                 hoisted_total++;
+                checks_stale = true;
                 if (field_hoist && nd.op == K::CheckShape) shapes_stale = true;
             }
         }
