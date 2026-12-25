@@ -167,6 +167,7 @@ struct Node {
 // K::AddI / K::SubI with this imm: the 32-bit result that wraps, with no overflow check (its only reader wanted ToInt32 of the exact sum). (imm is in the value
 // numbering's key: it is never merged with a checked one.)
 constexpr uint64_t kWrapI32 = 0x57524150u;
+constexpr uint32_t kLookupSplit = 0x400;   // K::StoreLookup aux: a slot of the global object, its index in aux's high 16 bits, the object operand b (StaLookup)
 // K::MulI with this imm2: what reads the product cannot tell a negative zero from zero (Builder::truncate_arith), so the product has no sign test.
 constexpr uint64_t kNoNegZero = 0x4E4F4E5Au;
 // K::LoadElem with this imm2: its index is known to be within the array's elements (Builder::elide_bounds), and it reads with no range check.
@@ -494,6 +495,7 @@ struct Config {
     bool desc_by_proto = true;        // QUANTA_OPT_DESC_BY_PROTO=0: a shape check tests the descriptor flag itself even when a prototype check of the same object follows
     bool global_const = true;         // QUANTA_OPT_GLOBAL_CONST=0: a global on the object that nothing has changed is read from its slot instead of being the value it holds (Object::fold_global_slot)
     bool const_props = true;          // QUANTA_OPT_CONST_PROPS=0: an own property of an object the unit knows (a global function's static) is read from its slot instead of being the value it holds
+    bool global_store_split = true;   // QUANTA_OPT_GLOBAL_STORE_SPLIT=0: a global on the object written through its cache entry (else as LdaLookup's split reads)
     bool global_split = true;         // QUANTA_OPT_GLOBAL_SPLIT=0: a global on the object read through its cache entry, instead of guards a region shares and a slot read
     bool mod_int = true;              // QUANTA_OPT_MOD_INT=0: a remainder of int32 values by a positive constant stays a double remainder
     bool poly_sets_miss = true;       // QUANTA_OPT_POLY_SETS_MISS=0: only a polymorphic read that leaves for any other shape vouches for the next one
@@ -533,6 +535,7 @@ struct Config {
     bool thunk_warm = true;             // a native thunk compiles its callee's cold blocks too (QUANTA_OPT_THUNK_WARM)
     uint32_t thunk_insns = 3000;       // a native thunk's own callee (the whole of the unit: no larger than the callee's own unit would be)
     bool inline_new = true;            // QUANTA_OPT_INLINE_NEW=0: `new F` always calls helper_new_object
+    bool const_new = true;             // QUANTA_OPT_CONST_NEW=0: `new` of a constant constructor pushes it for the inline path too
     bool inline_instanceof = true;     // QUANTA_OPT_INSTANCEOF=0: `instanceof` always calls the runtime
     bool instanceof_prim = true;       // QUANTA_OPT_INSTANCEOF_PRIM=0: `x instanceof F` of a primitive x calls the runtime
     bool instanceof_bool = true;       // QUANTA_OPT_INSTANCEOF_BOOL=0: the result of `instanceof` is kept as a tagged value
@@ -784,6 +787,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_MAXSTEPS")) c.max_step_percent = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_ENV_STORE")) c.soft_env_store = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_GLOBAL_SPLIT")) c.global_split = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_GLOBAL_STORE_SPLIT")) c.global_store_split = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_GLOBAL_CONST")) c.global_const = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SHADOW_PATCH")) c.shadow_patch = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SLOT_ALIAS")) c.slot_alias = e[0] != '0';
@@ -955,6 +959,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_NATIVE_EFFECTS")) c.native_effects = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_GETTERS")) c.inline_getters = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF")) c.inline_instanceof = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_CONST_NEW")) c.const_new = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_BARRIER")) c.fresh_barrier = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF_BOOL")) c.instanceof_bool = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF_PRIM")) c.instanceof_prim = e[0] != '0';
@@ -2817,6 +2822,36 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             return true;
         }
         const int32_t val = tagged(value(acc()));
+        // A global that lives in a slot of the global object, written as one is read (LdaLookup's global split): the entry's facts as guards the region shares
+        // (no binding has come to shadow it, no descriptor has been defined, the object has its shape), and the value into that slot. A slot some unit was
+        // compiled from (Object::fold_global_slot), or any slot of a watched global that is a prototype too, takes the runtime's store at run time.
+        if (config().global_store_split && !(avoid_ && avoid_->no_global_split)) {
+            const uint64_t cur_epoch = Environment::binding_shadow_epoch();
+            const BytecodeChunk::LookupCacheEntry* src = nullptr;
+            const BytecodeChunk::LookupCacheEntry* ep = &base[nidx];
+            if (ep->shadow_epoch == cur_epoch && ep->obj_shape()) src = ep;
+            else if (root && F().chunk->uses_lookup_cache && !F().chunk->dynamic_scope && F().chunk->lookup_cache.data()[nidx].shadow_epoch == cur_epoch &&
+                     F().chunk->lookup_cache.data()[nidx].obj_shape())
+                src = &F().chunk->lookup_cache.data()[nidx];
+            Object* bo = src && src->env ? src->env->get_binding_object() : nullptr;
+            if (bo && src->writable && bo->get_shape() == src->obj_shape() && src->descriptor_epoch == Object::descriptor_epoch() &&
+                bo->get_shape_slot_unchecked(src->obj_slot_index) && bo->get_type() != Object::ObjectType::Function && src->obj_slot_index < Object::kConstSlots) {
+                uint64_t word;
+                std::memcpy(&word, reinterpret_cast<const uint8_t*>(bo) + JitObjectLayout::shape(), 8);
+                epoch_guard(3 | 0x10, cur_epoch, -4);
+                epoch_guard(1 | 0x10, Object::descriptor_epoch(), -4);
+                const int32_t po = guarded(K::CheckObj, Rep::Ptr, const_of(Value(bo)), -1, 0);
+                const int32_t sg = emit(K::CheckShape, Rep::None, po, -1, 1, word);
+                State sst = g_.states[snapshot()];
+                sst.edge_var = -4;
+                g_.states.push_back(std::move(sst));
+                g_.n[sg].state = static_cast<int32_t>(g_.states.size() - 1);
+                g_.n[sg].imm2 = 1;
+                const int32_t st = guarded(K::StoreLookup, Rep::None, val, po, laux | kLookupSplit | (static_cast<uint32_t>(src->obj_slot_index) << 16), limm);
+                if (st >= 0) g_.n[st].imm2 = reinterpret_cast<uint64_t>(F().chunk->names[nidx]);
+                return true;
+            }
+        }
         const int32_t st = guarded(K::StoreLookup, Rep::None, val, -1, laux, limm);
         if (st >= 0) g_.n[st].imm2 = reinterpret_cast<uint64_t>(F().chunk->names[nidx]);     // (see LdaLookup)
         return true;
@@ -10840,7 +10875,7 @@ private:
     // `new F` made in place: the copy helper_new_object makes of the object the site's first `new` finished (its header, core and slots), when the site has one, F's
     // `prototype` is still the one it was made with and one engine runs; the function is the word on top of the stack. Every check comes before anything is written, and
     // each one goes to `slow` (the helper). RAX holds the boxed object at the end; false when nothing was emitted.
-    bool emit_inline_new(uint64_t desc, Label& slow) {
+    bool emit_inline_new(uint64_t desc, Label& slow, const Function* known_fn = nullptr) {
         using ND = JitCode::OptUnit::NewDesc;
         static const bool off = std::getenv("QUANTA_NO_INLINE_ALLOC") != nullptr;
         const auto* d = reinterpret_cast<const ND*>(desc);
@@ -10852,9 +10887,13 @@ private:
         Heap::JitAlloc ja;
         if (!Heap::jit_pure_alloc(size, CellKind::Object, ja, &g_.tv.alloc)) return false;
         auto D = [](size_t v) { return static_cast<int32_t>(v); };
-        a_.mov_load(R11, mem(RSP, 0));
-        a_.mov_imm64(RCX, 0x0000FFFFFFFFFFFFull);
-        a_.and_(R11, RCX);
+        if (known_fn) {
+            a_.mov_imm64(R11, reinterpret_cast<uint64_t>(known_fn));      // (the constructor is a constant: nothing pushed, nothing to untag)
+        } else {
+            a_.mov_load(R11, mem(RSP, 0));
+            a_.mov_imm64(RCX, 0x0000FFFFFFFFFFFFull);
+            a_.and_(R11, RCX);
+        }
         a_.mov_load(RAX, mem(R11, D(JitObjectLayout::function_prototype())));
         a_.test(RAX, RAX);
         a_.jcc(CC_E, slow);
@@ -15426,14 +15465,27 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::NewObject: {
         Label& dl = deopt_label(n.state);
-        const Reg fr = use_g(n.a, RAX);
-        a_.push(fr);
         Label slow, made;
-        const bool inline_alloc = emit_inline_new(n.imm, slow);
-        if (inline_alloc) {
-            a_.pop(RCX);
-            a_.jmp(made);
-            a_.bind(slow);
+        bool inline_alloc;
+        const Node& fnode = g_.n[n.a];
+        if (config().const_new && fnode.op == K::ConstTagged && std::bit_cast<Value>(fnode.imm).is_function()) {
+            // A constructor the unit knows: the inline path takes its pointer as a constant, and only the call pushes it.
+            inline_alloc = emit_inline_new(n.imm, slow, std::bit_cast<Value>(fnode.imm).as_function());
+            if (inline_alloc) {
+                a_.jmp(made);
+                a_.bind(slow);
+            }
+            a_.mov_imm64(RCX, fnode.imm);
+            a_.push(RCX);
+        } else {
+            const Reg fr = use_g(n.a, RAX);
+            a_.push(fr);
+            inline_alloc = emit_inline_new(n.imm, slow);
+            if (inline_alloc) {
+                a_.pop(RCX);
+                a_.jmp(made);
+                a_.bind(slow);
+            }
         }
         a_.mov_imm64(RCX, n.imm);
         a_.push(RCX);
@@ -16432,6 +16484,47 @@ inline void Emitter::emit_node(int32_t id) {
     case K::CheckLookupRes: case K::StoreLookup: {
         const bool store = n.op == K::StoreLookup;
         Label& dl = deopt_label(n.state);
+        if (store && (n.aux & kLookupSplit)) {
+            // A slot of the global object (StaLookup's split): the guards before it hold the entry's facts. The slot's state in the watch's table says whether the
+            // runtime has to make the store (Object::fold_global_slot): then the helper does, through the entry.
+            const uint32_t idx = n.aux >> 16;
+            const Reg v = use_g(n.a, RDX);
+            const Reg o = use_g(n.b, RAX);
+            Label& slow = new_label();
+            Label& back = new_label();
+            if (g_.tv.const_slots) {
+                a_.mov_imm64(R11, reinterpret_cast<uint64_t>(g_.tv.const_slots) + idx);
+                a_.test8_mem_imm(mem(R11), Object::kConstSlowStore);
+                a_.jcc(CC_NE, slow);
+            }
+            a_.mov_load(R11, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            a_.mov_store(mem(R11, static_cast<int32_t>(idx * sizeof(Value))), v);
+            emit_barrier_check(n.a, o, v, true);
+            a_.bind(back);
+            const uint64_t imm = n.imm;
+            const bool rootf = (n.aux & 0x100) != 0;
+            cold_.push_back([this, v, imm, rootf, &slow, &back, &dl]() {
+                a_.bind(slow);
+                if (rootf) {
+                    a_.mov_load(RCX, mem(RBX, static_cast<int32_t>(kOffLookup)));
+                    if (imm) a_.add_imm(RCX, static_cast<int32_t>(imm));
+                } else {
+                    a_.mov_imm64(RCX, imm);
+                }
+                int32_t bytes;
+                save_live(bytes);
+                a_.push(RCX);
+                a_.push(v);
+                a_.pop(abi::A1);
+                a_.pop(abi::A0);
+                call_c(reinterpret_cast<const void*>(&helper_lookup_store));
+                restore_live(bytes);
+                a_.test(RAX, RAX);
+                a_.jcc(CC_E, dl);
+                a_.jmp(back);
+            });
+            return;
+        }
         const Reg v = store ? use_g(n.a, RDX) : RDX;
         if (n.aux & 0x100) {
             a_.mov_load(RCX, mem(RBX, static_cast<int32_t>(kOffLookup)));
