@@ -101,7 +101,7 @@ enum class K : uint8_t {
     // Integers: a number that is an int32 for as long as the speculation holds, kept in a general register (see Builder::narrow_integers).
     AddI, SubI, MulI,     // I32 a, b -> I32; deopt when the result leaves the int32 range (MulI: or is a negative zero)
     CheckI32,             // Tagged -> I32, deopt unless a number whose value is an int32 and not a negative zero
-    CmpI,                 // I32 a, I32 b -> Bool; aux: 0 <, 1 >, 2 <=, 3 >=, 4 ==, 5 !=
+    CmpI,                 // I32 a, I32 b -> Bool; aux: 0 <, 1 >, 2 <=, 3 >=, 4 ==, 5 !=; unsigned: 6 <, 7 >, 8 <=, 9 >=
     NewArray,             // Tagged: a fresh array with room for aux elements (an array literal), or deopt
     LoadProtoPoly,        // Ptr a -> Tagged: a property found on the prototype chain, for the receiver shapes of g_.proto_polys[aux] (each with its prototype and where the value is), or deopt
     CheckDenseSt,         // CheckDense for a store: an array dense but for a tail of holes will do
@@ -534,6 +534,7 @@ struct Config {
     bool proto_mega_probe = true;      // QUANTA_OPT_PROTO_MEGA_PROBE=0: a read at a site past its prototype entries does not ask the shared cache
     bool mega_front = true;            // QUANTA_OPT_MEGA_FRONT=0: a megamorphic read's shared-cache probe is not tried first, in a front of its own
     bool truncate_arith = true;        // QUANTA_OPT_TRUNC=0: an int32 sum whose only readers take ToInt32 of it keeps its overflow test, a product read the same way its sign test
+    bool unsigned_cmp = true;          // QUANTA_OPT_UNSIGNED_CMP=0: a comparison of two uint32 values stays a double comparison
     bool wrap_trees = true;            // QUANTA_OPT_WRAP_TREES=0: ToInt32 of a sum of sums of int32 values stays in doubles
     bool rt_own_inline = true;         // QUANTA_OPT_RT_OWN_INLINE=0: a named read left to the runtime reads no own slot in line
     bool mega_scan = true;             // QUANTA_OPT_MEGA_SCAN: the shared call scan asks the mega table itself
@@ -850,6 +851,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_MEGA_PROBE")) c.proto_mega_probe = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_FRONT")) c.mega_front = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_WRAP_TREES")) c.wrap_trees = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_UNSIGNED_CMP")) c.unsigned_cmp = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TRUNC")) c.truncate_arith = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_OWN_INLINE")) c.rt_own_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_CALLS")) c.mega_calls = std::atoi(e) != 0;
@@ -1458,6 +1460,7 @@ private:
         return at < g_.entry_types.size() ? g_.entry_types[at] : EntryType::Unknown;
     }
     void narrow_integers();
+    void unsigned_compares();
     void compute_ranges();
     void truncate_arith();
     void elide_bounds();
@@ -5747,6 +5750,7 @@ inline void Builder::finalize() {
     // (Reads value numbering made of polymorphic ones, on a receiver whose shape it learned: their butterfly pointer shared too.)
     if (late_slots_ && config().share_bfly) { split_butterflies(); cse(); }
     narrow_integers();
+    if (config().unsigned_cmp) unsigned_compares();
     hoist_invariants();
     truncate_arith();
     compute_ranges();
@@ -6498,6 +6502,54 @@ inline void Builder::hoist_invariants() {
 // values is an int32 unless it overflows (or, for a product, is a negative zero), and when it does the unit leaves through the frame state the instruction was made with.
 // A value is taken for an int32 when it is a constant that is one, the result of an integer operation, a phi all of whose inputs are, or -- on the entry of a loop -- a
 // register that holds one right now; anything else (a division, a value loaded from an object or an array, a function's parameter) stays a double.
+// A comparison of two uint32 values (`(a >>> 0) < (b >>> 0)`, as code compiled to asm.js style compares unsigned numbers), or of one with a whole constant in
+// the uint32 range, is an unsigned 32-bit comparison: neither value needs its double. QUANTA_OPT_UNSIGNED_CMP=0 turns it off.
+inline void Builder::unsigned_compares() {
+    auto dbl = [](uint64_t bits) { double d; std::memcpy(&d, &bits, 8); return d; };
+    for (int32_t blk : g_.rpo) {
+        std::vector<int32_t> out;
+        bool changed = false;
+        const std::vector<int32_t> nodes = g_.b[blk].nodes;
+        for (int32_t id : nodes) {
+            uint32_t code = 99;
+            if (!g_.n[id].dead) {
+                switch (g_.n[id].op) {
+                case K::LtF: code = 6; break;
+                case K::GtF: code = 7; break;
+                case K::LeF: code = 8; break;
+                case K::GeF: code = 9; break;
+                case K::EqF: code = 4; break;
+                case K::NeF: code = 5; break;
+                default: break;
+                }
+            }
+            if (code == 99) { out.push_back(id); continue; }
+            const int32_t xa = resolve(g_.n[id].a), xb = resolve(g_.n[id].b);
+            if (xa < 0 || xb < 0) { out.push_back(id); continue; }
+            auto u32 = [&](int32_t x) { return g_.n[x].op == K::U32ToF64; };
+            auto whole = [&](int32_t x) {
+                if (g_.n[x].op != K::ConstF64) return false;
+                const double d = dbl(g_.n[x].imm);
+                return d >= 0 && d <= 4294967295.0 && d == std::floor(d);
+            };
+            if (!((u32(xa) && (u32(xb) || whole(xb))) || (whole(xa) && u32(xb)))) { out.push_back(id); continue; }
+            auto narrow = [&](int32_t x) {
+                if (u32(x)) return resolve(g_.n[x].a);
+                const int32_t c = add_node(blk, K::ConstI32, Rep::I32, -1, -1, 0, static_cast<uint32_t>(dbl(g_.n[x].imm)));
+                g_.n[c].state = -1;
+                out.push_back(c);
+                return c;
+            };
+            const int32_t ia = narrow(xa), ib = narrow(xb);
+            Node& nd = g_.n[id];
+            nd.op = K::CmpI; nd.rep = Rep::Bool; nd.aux = code; nd.a = ia; nd.b = ib; nd.c = -1; nd.state = -1;
+            out.push_back(id);
+            changed = true;
+        }
+        if (changed) g_.b[blk].nodes = std::move(out);
+    }
+}
+
 inline void Builder::narrow_integers() {
     if (soft()) return;   // (its overflow checks are speculation too)
     if (!config().int32) return;
@@ -13123,7 +13175,7 @@ inline void Emitter::emit_node(int32_t id) {
         const bool kb = g_.n[n.b].op == K::ConstI32;      // (a constant is the instruction's own operand, as in the fused branch)
         const Reg b = kb ? RCX : use_g(n.b, RCX);
         const Reg d = def_g(id, RDX);
-        static const Cond cc[6] = {CC_L, CC_G, CC_LE, CC_GE, CC_E, CC_NE};
+        static const Cond cc[10] = {CC_L, CC_G, CC_LE, CC_GE, CC_E, CC_NE, CC_B, CC_A, CC_BE, CC_AE};
         if (kb) a_.cmp32_imm(a, static_cast<int32_t>(g_.n[n.b].imm)); else a_.cmp32(a, b);
         a_.mov_imm32(RAX, 0);
         a_.setcc(cc[n.aux], RAX);
@@ -17350,8 +17402,8 @@ inline void Emitter::emit_term(int32_t blk, size_t layout_index) {
                 return;
             }
 #endif
-            static const Cond cc[6] = {CC_L, CC_G, CC_LE, CC_GE, CC_E, CC_NE};
-            static const Cond inv[6] = {CC_GE, CC_LE, CC_G, CC_L, CC_NE, CC_E};
+            static const Cond cc[10] = {CC_L, CC_G, CC_LE, CC_GE, CC_E, CC_NE, CC_B, CC_A, CC_BE, CC_AE};
+            static const Cond inv[10] = {CC_GE, CC_LE, CC_G, CC_L, CC_NE, CC_E, CC_AE, CC_BE, CC_A, CC_B};
             const Reg a = use_g(cn.a, RAX);
             if (g_.n[cn.b].op == K::ConstI32) a_.cmp32_imm(a, static_cast<int32_t>(g_.n[cn.b].imm));
             else a_.cmp32(a, use_g(cn.b, RCX));
