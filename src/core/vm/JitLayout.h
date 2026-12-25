@@ -263,6 +263,11 @@ struct JitCode {
             KeyWay* kh = nullptr;
             uint32_t kh_fills = 0;
             uint32_t misses = 0;                       // (a polymorphic read's miss path, helper_poly_miss) the receivers of other shapes it has served
+            // A named read that had learned nothing when its unit was built (code the interpreter had not reached yet): the own slot it last found for an
+            // ordinary object's shape (helper_rt_getnamed fills it), which the generated code reads with no call while the sweep generation is the one it
+            // was found under (a shape that has gone cannot pass for it).
+            // Two ways: an object of two shapes (one that had a field added later) is read with no call either way.
+            uint64_t ic_word = 0, ic_word2 = 0, ic_gen = ~0ull; uint32_t ic_slot = 0, ic_slot2 = 0; bool ic_on = false, ic_next = false;
             const void* named_exe = nullptr;          // (helper_rt_setfnname) the executable whose declaration site already holds this name
             // A keyed read of a function's property (`String[k]` with k "fromCharCode", `f[k]` with k "call"): the last function, key and where the value was
             // (its own slot, or a prototype's), valid while the function's shape word and the descriptor epoch (and for a prototype's, its prototype and the

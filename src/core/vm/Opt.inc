@@ -495,6 +495,7 @@ struct Config {
     bool global_const = true;         // QUANTA_OPT_GLOBAL_CONST=0: a global on the object that nothing has changed is read from its slot instead of being the value it holds (Object::fold_global_slot)
     bool const_props = true;          // QUANTA_OPT_CONST_PROPS=0: an own property of an object the unit knows (a global function's static) is read from its slot instead of being the value it holds
     bool global_split = true;         // QUANTA_OPT_GLOBAL_SPLIT=0: a global on the object read through its cache entry, instead of guards a region shares and a slot read
+    bool rt_ic = true;                // QUANTA_OPT_RT_IC=0: a named read left to the runtime before its site learned anything always calls
     bool mod_int = true;              // QUANTA_OPT_MOD_INT=0: a remainder of int32 values by a positive constant stays a double remainder
     bool poly_sets_miss = true;       // QUANTA_OPT_POLY_SETS_MISS=0: only a polymorphic read that leaves for any other shape vouches for the next one
     bool poly_sets = true;            // QUANTA_OPT_POLY_SETS=0: a polymorphic read after another of the same object still tests the shape
@@ -861,6 +862,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_UNSIGNED_CMP")) c.unsigned_cmp = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_POLY_SETS")) c.poly_sets = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MOD_INT")) c.mod_int = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_RT_IC")) c.rt_ic = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_POLY_SETS_MISS")) c.poly_sets_miss = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TRUNC")) c.truncate_arith = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_OWN_INLINE")) c.rt_own_inline = std::atoi(e) != 0;
@@ -9493,7 +9495,19 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, u
             if (!obj->has_any_descriptor_override() || (config().desc_miss_read && desc_miss(d, obj))) {
                 for (uint8_t k = 0; k < fb->count; k++) {
                     const FeedbackSlot::Entry& e = fb->entries[k];
-                    if (e.word == word && !e.is_accessor) return std::bit_cast<uint64_t>(*obj->shape_slot_for_cached_index(e.slot_index));
+                    if (e.word == word && !e.is_accessor) {
+                        if (d->ic_on && rv.is_object() && obj->get_type() == Object::ObjectType::Ordinary && !obj->has_any_descriptor_override()) {
+                            auto* md = const_cast<JitCode::OptUnit::RtDesc*>(d);
+                            const uint64_t gen = Collector::sweep_generation();
+                            if (md->ic_gen != gen) { md->ic_word = md->ic_word2 = 0; md->ic_gen = gen; md->ic_next = false; }
+                            if (md->ic_word != word && md->ic_word2 != word) {
+                                if (!md->ic_next) { md->ic_word = word; md->ic_slot = e.slot_index; }
+                                else { md->ic_word2 = word; md->ic_slot2 = e.slot_index; }
+                                md->ic_next = !md->ic_next;
+                            }
+                        }
+                        return std::bit_cast<uint64_t>(*obj->shape_slot_for_cached_index(e.slot_index));
+                    }
                 }
                 Value out;
                 if (VM::inherited_data_entry(*fb, obj, out)) return std::bit_cast<uint64_t>(out);
@@ -14204,6 +14218,48 @@ inline void Emitter::emit_node(int32_t id) {
                     a_.jmp(*fast_done);
                     a_.bind(miss);
                 }
+                a_.bind(slow);
+            }
+        }
+        if (n.aux == kRtGetNamed && n.a >= 0 && !fast_done && config().rt_ic && g_.tv.sweep_gen) {
+            // A read whose site had learned nothing when the unit was built: the slot it last found (RtDesc::ic_word), read here with no call.
+            using RD = JitCode::OptUnit::RtDesc;
+            auto* d = reinterpret_cast<RD*>(n.imm);
+            const FeedbackBody* fb = d->slot->peek();
+            if (!d->is_length && !d->is_prototype && (!fb || (fb->count == 0 && !fb->mega && !fb->proto_mega))) {
+                d->ic_on = true;
+                Label& slow = new_label();
+                fast_done = &new_label();
+                const Reg v = use_g(n.a, RAX);
+                a_.mov(RCX, v);
+                a_.shr_imm(RCX, 48);
+                a_.cmp32_imm(RCX, kTopObject);
+                a_.jcc(CC_NE, slow);
+                a_.mov(RCX, v);
+                a_.shl_imm(RCX, 16);
+                a_.shr_imm(RCX, 16);
+                a_.test8_mem_imm(mem(RCX, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
+                a_.jcc(CC_NE, slow);
+                a_.mov_imm64(R11, reinterpret_cast<uint64_t>(d));
+                a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.sweep_gen));
+                a_.mov_load(RAX, mem(RAX, 0));
+                a_.cmp_load(RAX, mem(R11, static_cast<int32_t>(offsetof(RD, ic_gen))));
+                a_.jcc(CC_NE, slow);
+                Label& second = new_label();
+                Label& have = new_label();
+                a_.mov_load(RDX, mem(RCX, static_cast<int32_t>(JitObjectLayout::shape())));
+                a_.cmp_load(RDX, mem(R11, static_cast<int32_t>(offsetof(RD, ic_word))));
+                a_.jcc(CC_NE, second);
+                a_.mov_load32(RDX, mem(R11, static_cast<int32_t>(offsetof(RD, ic_slot))));
+                a_.bind(have);
+                a_.mov_load(RCX, mem(RCX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                a_.mov_load(RAX, mem_idx(RCX, RDX, 8, 0));
+                a_.jmp(*fast_done);
+                a_.bind(second);
+                a_.cmp_load(RDX, mem(R11, static_cast<int32_t>(offsetof(RD, ic_word2))));
+                a_.jcc(CC_NE, slow);
+                a_.mov_load32(RDX, mem(R11, static_cast<int32_t>(offsetof(RD, ic_slot2))));
+                a_.jmp(have);
                 a_.bind(slow);
             }
         }
