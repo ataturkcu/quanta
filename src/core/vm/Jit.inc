@@ -4017,7 +4017,7 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
         const char* kind = gkind ? gkind : "";
         // An integer speculation that failed (a sum or a product that left the int32 range, a loop variable that was not an integer): the next build keeps that
         // operation (or the variables entering that loop) as doubles instead of leaving the instruction to the interpreter.
-        const bool int_guard = !std::strcmp(kind, "AddI") || !std::strcmp(kind, "SubI") || !std::strcmp(kind, "MulI") || !std::strcmp(kind, "CheckI32");
+        const bool int_guard = !std::strcmp(kind, "AddI") || !std::strcmp(kind, "SubI") || !std::strcmp(kind, "MulI") || !std::strcmp(kind, "CheckI32") || !std::strcmp(kind, "ModI");
         // A callee that none of the inlined ones matched: the site stays inlined for those and calls the rest through the runtime (the next build).
         const bool call_guard = !std::strcmp(kind, "CheckFn") || !std::strcmp(kind, "CallNative");
         const bool trap = !std::strcmp(kind, "Trap");

@@ -144,6 +144,7 @@ enum class K : uint8_t {
     StrLen,               // Ptr a (a string): its length in bytes, F64; deopt unless it is flat and single-byte (a for-of over it in the index form)
     StrElem,              // Ptr a (a string), I32 b: the one-character string of byte b, Tagged; deopt unless it is flat, single-byte and b is in it, or the thread's cell is not there
     TypedLen,             // Ptr a (a view CheckTyped vouched for) -> F64: its length; like TypedData, the same for as long as nothing runs script
+    ModI,                 // I32 a, I32 b (a positive constant) -> I32: a % b; leaves where the answer would be a negative zero (a negative a, a zero remainder)
 };
 
 struct Node {
@@ -371,7 +372,7 @@ struct Graph {
 
 inline const char* kname(K k) {
     static const char* names[] = {
-        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp", "CheckKey", "CheckTyped", "TypedData", "RawF64", "TruncKey", "StorePoly", "LoadBfly", "EnvHop", "CheckEnvLayout", "RootEnv", "StrLen", "StrElem", "TypedLen"};
+        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp", "CheckKey", "CheckTyped", "TypedData", "RawF64", "TruncKey", "StorePoly", "LoadBfly", "EnvHop", "CheckEnvLayout", "RootEnv", "StrLen", "StrElem", "TypedLen", "ModI"};
     return names[static_cast<int>(k)];
 }
 inline const char* rname(Rep r) {
@@ -494,6 +495,7 @@ struct Config {
     bool global_const = true;         // QUANTA_OPT_GLOBAL_CONST=0: a global on the object that nothing has changed is read from its slot instead of being the value it holds (Object::fold_global_slot)
     bool const_props = true;          // QUANTA_OPT_CONST_PROPS=0: an own property of an object the unit knows (a global function's static) is read from its slot instead of being the value it holds
     bool global_split = true;         // QUANTA_OPT_GLOBAL_SPLIT=0: a global on the object read through its cache entry, instead of guards a region shares and a slot read
+    bool mod_int = true;              // QUANTA_OPT_MOD_INT=0: a remainder of int32 values by a positive constant stays a double remainder
     bool poly_sets_miss = true;       // QUANTA_OPT_POLY_SETS_MISS=0: only a polymorphic read that leaves for any other shape vouches for the next one
     bool poly_sets = true;            // QUANTA_OPT_POLY_SETS=0: a polymorphic read after another of the same object still tests the shape
     bool cse_merge = true;            // QUANTA_OPT_CSE_MERGE=0: blocks where paths meet start with nothing known, and polymorphic reads stay so after a shape guard
@@ -858,6 +860,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_WRAP_TREES")) c.wrap_trees = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_UNSIGNED_CMP")) c.unsigned_cmp = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_POLY_SETS")) c.poly_sets = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_MOD_INT")) c.mod_int = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_POLY_SETS_MISS")) c.poly_sets_miss = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TRUNC")) c.truncate_arith = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_OWN_INLINE")) c.rt_own_inline = std::atoi(e) != 0;
@@ -2356,7 +2359,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         const K k = op == Op::Add ? K::AddF : op == Op::Sub ? K::SubF : op == Op::Mul ? K::MulF : op == Op::Mod ? K::ModF : K::DivF;
         // Add, subtract and multiply carry the frame state of this instruction: narrow_integers may turn them into int32 operations that leave the unit when the
         // result leaves the int32 range (the state is dropped from those that stay doubles). aux: the pc, which the avoid table is asked about.
-        if (config().int32 && !soft_num() && (k == K::AddF || k == K::SubF || k == K::MulF) && !kept_double(in.pc)) {
+        if (config().int32 && !soft_num() && (k == K::AddF || k == K::SubF || k == K::MulF || (k == K::ModF && config().mod_int)) && !kept_double(in.pc)) {
             set(acc(), guarded(k, Rep::F64, a, b, in.pc));
             return true;
         }
@@ -6631,13 +6634,18 @@ inline void Builder::narrow_integers() {
             case K::ConstF64: isint[id] = int_const(nd); break;
             case K::I32ToF64: isint[id] = 1; break;
             case K::CheckNum: isint[id] = entry_int(nd) || intish(id); break;
-            case K::AddF: case K::SubF: case K::MulF: if (nd.state >= 0) { tentative[id] = 1; isint[id] = 1; work.push_back(id); } break;
+            case K::AddF: case K::SubF: case K::MulF: case K::ModF: if (nd.state >= 0) { tentative[id] = 1; isint[id] = 1; work.push_back(id); } break;
             case K::Phi: tentative[id] = 1; isint[id] = 1; work.push_back(id); break;
             default: break;
             }
         }
     auto operands_int = [&](int32_t id) {
         const Node& nd = g_.n[id];
+        if (nd.op == K::ModF) {
+            // (an int32 remainder by a positive whole constant: no trap, no overflow)
+            const Node& dv = g_.n[resolve(nd.b)];
+            return isint[resolve(nd.a)] && dv.op == K::ConstF64 && int_const(dv) && dbl(dv.imm) > 0;
+        }
         if (nd.op == K::Phi) {
             for (int32_t o : nd.ins) { o = resolve(o); if (!isint[o]) return false; }
             return true;
@@ -6711,6 +6719,7 @@ inline void Builder::narrow_integers() {
             case K::AddF: nd.op = K::AddI; nd.rep = Rep::I32; break;
             case K::SubF: nd.op = K::SubI; nd.rep = Rep::I32; break;
             case K::MulF: nd.op = K::MulI; nd.rep = Rep::I32; break;
+            case K::ModF: nd.op = K::ModI; nd.rep = Rep::I32; break;
             case K::CheckNum: nd.op = K::CheckI32; nd.rep = Rep::I32; break;
             case K::Phi: nd.rep = Rep::I32; break;
             default: break;
@@ -6749,7 +6758,7 @@ inline void Builder::narrow_integers() {
     auto takes_i32 = [](K k) {
         switch (k) {
         case K::CmpI: case K::AddI: case K::SubI: case K::MulI: case K::NonNegI32: case K::AndI: case K::OrI: case K::XorI: case K::ShlI: case K::SarI: case K::ShrI: case K::NotI:
-        case K::I32ToF64: case K::U32ToF64: case K::Phi: return true;
+        case K::I32ToF64: case K::U32ToF64: case K::Phi: case K::ModI: return true;
         default: return false;
         }
     };
@@ -7135,6 +7144,13 @@ inline void Builder::compute_ranges() {
                     const R a = get(nd.a), b = get(nd.b);
                     const int64_t c[4] = {a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi};
                     nr = clampr(*std::min_element(c, c + 4), *std::max_element(c, c + 4));
+                    break;
+                }
+                case K::ModI: {
+                    // (the divisor a positive constant: the remainder has the dividend's sign and is smaller than the divisor)
+                    const R a = get(nd.a);
+                    const int64_t k = static_cast<int32_t>(g_.n[nd.b].imm) - 1;
+                    nr = a.lo >= 0 ? R{0, std::min<int64_t>(a.hi, k), true} : R{-k, a.hi >= 0 ? k : 0, true};
                     break;
                 }
                 case K::AndI: {
@@ -13052,6 +13068,27 @@ inline void Emitter::emit_node(int32_t id) {
         }
         if (loc_[id].kind == kGpr && static_cast<Reg>(loc_[id].reg) != d) a_.mov32(static_cast<Reg>(loc_[id].reg), d);
         else commit_g(id, d);
+        return;
+    }
+    case K::ModI: {
+        // The divisor is a positive constant (narrow_integers): no division by zero, no INT_MIN / -1.
+        const Reg a = use_g(n.a, RAX);
+        const Reg d = def_g(id, RDX);
+        a_.mov32(R11, a);
+        if (a != RAX) a_.mov32(RAX, a);
+        a_.mov_imm32(RCX, static_cast<int32_t>(g_.n[n.b].imm));
+        a_.rem32(RDX, RAX, RCX);
+        if (g_.n[n.a].rlo < 0) {
+            // A zero remainder of a negative dividend is a negative zero.
+            Label& ok = new_label();
+            a_.test32(RDX, RDX);
+            a_.jcc(CC_NE, ok);
+            a_.test32(R11, R11);
+            a_.jcc(CC_S, deopt_label(n.state));
+            a_.bind(ok);
+        }
+        if (d != RDX) a_.mov32(d, RDX);
+        commit_g(id, d);
         return;
     }
     case K::MulI: {
