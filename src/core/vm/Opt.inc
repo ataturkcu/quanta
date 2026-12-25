@@ -6031,13 +6031,14 @@ inline void Builder::apply_replacements() {
         fix(B.term.cond);
         for (int32_t id : B.nodes) { Node& nd = g_.n[id]; fix(nd.a); fix(nd.b); fix(nd.c); for (int32_t& o : nd.ins) fix(o); }
     }
+    // (In place: a vector made for every state, on every call, was most of what this cost.)
     for (State& st : g_.states) {
-        std::vector<std::pair<uint32_t, int32_t>> keep;
-        for (auto& [v, d] : st.defs) {
-            const int32_t r = resolve(d);
-            if (r >= 0) keep.push_back({v, r});
+        size_t w = 0;
+        for (size_t i = 0; i < st.defs.size(); i++) {
+            const int32_t r = resolve(st.defs[i].second);
+            if (r >= 0) st.defs[w++] = {st.defs[i].first, r};
         }
-        st.defs = std::move(keep);
+        st.defs.resize(w);
     }
 }
 
@@ -11200,28 +11201,42 @@ inline bool Emitter::allocate() {
         }
         return r;
     };
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
-            const int32_t blk = *it;
-            std::vector<uint64_t> out(words, 0);
-            for (int32_t s : g_.b[blk].succs) {
-                for (size_t w = 0; w < words; w++) out[w] |= live_in[s][w];
-                for (int32_t o : phi_operand(s, blk)) setb(out, o);
-            }
-            std::vector<uint64_t> live = out;
+    // Liveness: what each block uses before defining it (gen) and what it defines (kill) are found once, with the phi operands each predecessor passes
+    // on; the fixed point then only ORs and masks words (it walked every node of every block, their frame states included, and made two vectors a block,
+    // on every round).
+    auto solve_liveness = [&](auto&& uses_of, std::vector<std::vector<uint64_t>>& lin, std::vector<std::vector<uint64_t>>& lout) {
+        const size_t nb = g_.b.size();
+        std::vector<uint64_t> gen(nb * words, 0), kill(nb * words, 0), phiout(nb * words, 0);
+        for (int32_t blk : order_) {
+            uint64_t* G = gen.data() + static_cast<size_t>(blk) * words;
+            uint64_t* Kl = kill.data() + static_cast<size_t>(blk) * words;
+            uint64_t* P = phiout.data() + static_cast<size_t>(blk) * words;
+            auto set1 = [](uint64_t* v, int32_t i) { v[i >> 6] |= 1ull << (i & 63); };
             const Term& t = g_.b[blk].term;
-            if ((t.kind == T::Branch || t.kind == T::Return || t.kind == T::StepBranch) && t.cond >= 0 && needs_loc(t.cond)) setb(live, t.cond);
+            if ((t.kind == T::Branch || t.kind == T::Return || t.kind == T::StepBranch) && t.cond >= 0 && needs_loc(t.cond)) set1(G, t.cond);
             const auto& nodes = g_.b[blk].nodes;
             for (auto nit = nodes.rbegin(); nit != nodes.rend(); ++nit) {
                 const int32_t id = *nit;
-                if (needs_loc(id)) clrb(live, id);
-                for_uses(id, [&](int32_t u) { setb(live, u); });
+                if (needs_loc(id)) { G[id >> 6] &= ~(1ull << (id & 63)); set1(Kl, id); }
+                uses_of(id, [&](int32_t u) { set1(G, u); });
             }
-            if (live != live_in[blk]) { live_in[blk] = live; changed = true; }
-            if (out != live_out[blk]) { live_out[blk] = out; changed = true; }
+            for (int32_t s : g_.b[blk].succs) for (int32_t o : phi_operand(s, blk)) set1(P, o);
         }
-    }
+        std::vector<uint64_t> out(words), in(words);
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
+                const int32_t blk = *it;
+                const size_t base = static_cast<size_t>(blk) * words;
+                std::memcpy(out.data(), phiout.data() + base, words * sizeof(uint64_t));
+                for (int32_t s : g_.b[blk].succs) { const uint64_t* si = lin[s].data(); for (size_t w = 0; w < words; w++) out[w] |= si[w]; }
+                for (size_t w = 0; w < words; w++) in[w] = gen[base + w] | (out[w] & ~kill[base + w]);
+                if (in != lin[blk]) { std::copy(in.begin(), in.end(), lin[blk].begin()); changed = true; }
+                if (out != lout[blk]) { std::copy(out.begin(), out.end(), lout[blk].begin()); changed = true; }
+            }
+        }
+    };
+    solve_liveness(for_uses, live_in, live_out);
 
     // Intervals: one range per value, no holes.
     std::vector<int32_t> start(nn, INT32_MAX), end(nn, -1);
@@ -11291,28 +11306,7 @@ inline bool Emitter::allocate() {
             for (int32_t o : n.ins) if (o >= 0 && needs_loc(o)) fn(o);
         };
         std::vector<std::vector<uint64_t>> rin(g_.b.size(), std::vector<uint64_t>(words, 0)), rout(g_.b.size(), std::vector<uint64_t>(words, 0));
-        for (bool changed = true; changed;) {
-            changed = false;
-            for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
-                const int32_t blk = *it;
-                std::vector<uint64_t> out(words, 0);
-                for (int32_t sc : g_.b[blk].succs) {
-                    for (size_t w = 0; w < words; w++) out[w] |= rin[sc][w];
-                    for (int32_t o : phi_operand(sc, blk)) setb(out, o);
-                }
-                std::vector<uint64_t> live = out;
-                const Term& t = g_.b[blk].term;
-                if ((t.kind == T::Branch || t.kind == T::Return || t.kind == T::StepBranch) && t.cond >= 0 && needs_loc(t.cond)) setb(live, t.cond);
-                const auto& nodes = g_.b[blk].nodes;
-                for (auto nit = nodes.rbegin(); nit != nodes.rend(); ++nit) {
-                    const int32_t id = *nit;
-                    if (needs_loc(id)) clrb(live, id);
-                    for_real(id, [&](int32_t u) { setb(live, u); });
-                }
-                if (live != rin[blk]) { rin[blk] = live; changed = true; }
-                if (out != rout[blk]) { rout[blk] = out; changed = true; }
-            }
-        }
+        solve_liveness(for_real, rin, rout);
         for (int32_t blk : order_) {
             for (int32_t id : g_.b[blk].nodes) if (needs_loc(id)) rend[id] = std::max(rend[id], pos_[id]);
             for (size_t w = 0; w < words; w++) {
@@ -17595,8 +17589,8 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
     in_cold_flush_ = true;
     for (size_t i = 0; i < cold_.size(); i++) {
         if (code_map_on_) mark(cold_kname(cold_.ops[i]));
-        // (copied out: the piece may append more, which can move the list's storage)
-        std::function<void()> piece = cold_[i];
+        // (moved out: the piece may append more, which can move the list's storage; nothing reads a piece again once it has run)
+        std::function<void()> piece = std::move(cold_[i]);
         cold_mask_ = cold_.masks[i];
         piece();
     }
