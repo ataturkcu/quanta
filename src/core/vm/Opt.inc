@@ -11572,7 +11572,7 @@ inline bool Emitter::allocate() {
     loc_.assign(nn, Loc{});
     std::vector<int32_t> active_g, active_x;
     uint32_t free_g = 0, free_x = 0;
-    for (size_t i = 0; i < sizeof(kGprPool) / sizeof(kGprPool[0]); i++) if (!(native_ && kGprPool[i] == R12)) free_g |= 1u << i;
+    for (size_t i = 0; i < sizeof(kGprPool) / sizeof(kGprPool[0]); i++) free_g |= 1u << i;
     for (int r = kXmmFirst; r <= kXmmLast; r++) free_x |= 1u << r;
     auto gpr_index = [&](uint8_t reg) { for (size_t i = 0; i < sizeof(kGprPool) / sizeof(kGprPool[0]); i++) if (kGprPool[i] == reg) return static_cast<int>(i); return -1; };
     // A value on the stack shares the slot of a phi it is an input of (or a phi the slot of one of its inputs) when the two lives do not meet: the move
@@ -12369,9 +12369,8 @@ inline void Emitter::emit_state_flush(const State& st) {
             a_.mov_store(mem(RCX, static_cast<int32_t>((v - g_.acc_var - 1) * sizeof(Value))), val);
         }
         else {
-            Reg rb = R12;                                                      // (a native unit keeps its bank's address in R12)
-            if (!native_) { a_.mov_load(R11, mem(RBX, static_cast<int32_t>(kOffRegs))); rb = R11; }       // (else R12 is the allocator's)
-            a_.mov_store(mem(rb, static_cast<int32_t>(v * sizeof(Value))), val);
+            a_.mov_load(R11, mem(RBX, static_cast<int32_t>(kOffRegs)));       // (the bank's address: R12 is the allocator's, a native unit's too)
+            a_.mov_store(mem(R11, static_cast<int32_t>(v * sizeof(Value))), val);
         }
     }
 }
@@ -12847,9 +12846,8 @@ inline void Emitter::emit_node(int32_t id) {
         return;
     case K::LoadReg: {
         const Reg d = def_g(id, RAX);
-        Reg rb = R12;
-        if (!native_) { a_.mov_load(R11, mem(RBX, static_cast<int32_t>(kOffRegs))); rb = R11; }
-        a_.mov_load(d, mem(rb, static_cast<int32_t>(n.aux * sizeof(Value))));
+        a_.mov_load(R11, mem(RBX, static_cast<int32_t>(kOffRegs)));
+        a_.mov_load(d, mem(R11, static_cast<int32_t>(n.aux * sizeof(Value))));
         commit_g(id, d);
         return;
     }
@@ -15948,9 +15946,8 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::StoreReg: {
         const Reg s = use_g(n.a, RAX);
-        Reg rb = R12;
-        if (!native_) { a_.mov_load(R11, mem(RBX, static_cast<int32_t>(kOffRegs))); rb = R11; }
-        a_.mov_store(mem(rb, static_cast<int32_t>(n.aux * sizeof(Value))), s);
+        a_.mov_load(R11, mem(RBX, static_cast<int32_t>(kOffRegs)));
+        a_.mov_store(mem(R11, static_cast<int32_t>(n.aux * sizeof(Value))), s);
         return;
     }
     case K::StoreAcc: {
@@ -17639,7 +17636,6 @@ inline void Emitter::emit_native_entry() {
     a_.xor32(RAX, RAX);
     a_.mov_store(mem(RBX, static_cast<int32_t>(FrameOff::active)), RAX);
     a_.mov_store8(mem(RBX, static_cast<int32_t>(FrameOff::native_entered)), R11);
-    a_.lea(R12, mem(RBX, bank_rel - frame_rel));       // (the registers of the unit: the bank)
     a_.mov_imm64(R14, reinterpret_cast<uint64_t>(native_->rt));
     a_.sub32_mem_imm(mem(R14, static_cast<int32_t>(offsetof(JitRt, native_runs))), -1);
     for (int32_t blk : order_)
@@ -17709,7 +17705,6 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
 #endif
     a_.mov(RBX, abi::A0);
     a_.mov(R14, abi::A1);
-    if (native_) a_.mov_load(R12, mem(RBX, static_cast<int32_t>(kOffRegs)));
     a_.jmp_reg(abi::A2);
 
     compute_fresh_stores();
