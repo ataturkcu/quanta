@@ -6272,7 +6272,9 @@ inline void Builder::hoist_invariants() {
         bool edges_made = false;
         // The shapes the unit's guards give each object, and where: a guard outside the loop vouches for the whole of it, one inside for what it dominates.
         std::unordered_map<int32_t, std::vector<std::pair<uint64_t, int32_t>>> shape_guards;
+        bool shapes_stale = true;      // (gathered when next asked: a walk of every node, which each hoisted shape check made again)
         auto collect_shapes = [&]() {
+            shapes_stale = false;
             shape_guards.clear();
             for (int32_t b : g_.rpo)
                 for (int32_t id : g_.b[b].nodes) {
@@ -6281,9 +6283,9 @@ inline void Builder::hoist_invariants() {
                 }
         };
         const bool field_hoist = config().hoist_fields && !opaque && !other_named;
-        if (field_hoist) collect_shapes();
         // The one shape a guard that dominates `at` gives obj (0: none, or two that disagree); `outside`: only a guard outside the loop counts.
         auto shape_at = [&](int32_t obj, int32_t at, bool outside_only) -> uint64_t {
+            if (shapes_stale) collect_shapes();
             auto it = shape_guards.find(resolve(obj));
             if (it == shape_guards.end()) return 0;
             uint64_t sh = 0;
@@ -6317,8 +6319,10 @@ inline void Builder::hoist_invariants() {
             // A block that not every turn runs (after a branch that can leave the loop) gives up only what reads a view a closure holds -- the variable, its scope's
             // checks, the checks that it is a typed array and its data: reading them early changes nothing, and a check that would not have held there leaves
             // before the loop, which the next build learns (Avoid::nohoist).
+            // (Membership first: always_run walks the dominator tree for every latch and exit, and was asked for every block of the function.)
+            if (!L.body.count(b)) continue;
             const bool cond = b != H && !always_run(b);
-            if (!L.body.count(b) || (cond && !config().hoist_cond)) continue;
+            if (cond && !config().hoist_cond) continue;
             const std::vector<int32_t> nodes = g_.b[b].nodes;
             for (int32_t id : nodes) {
                 const Node nd = g_.n[id];             // (a copy: the clones below grow the node list)
@@ -6470,7 +6474,7 @@ inline void Builder::hoist_invariants() {
                     g_.n[id].dead = true;
                 }
                 hoisted_total++;
-                if (field_hoist && nd.op == K::CheckShape) collect_shapes();
+                if (field_hoist && nd.op == K::CheckShape) shapes_stale = true;
             }
         }
     }
