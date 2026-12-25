@@ -44,6 +44,9 @@ public:
         // instead of being freed here.
         void (*external_release)(void* data, void* user) = nullptr;
         void* external_user = nullptr;
+        // A small store comes from operator new (mimalloc), zeroed by hand, and goes back the same way.
+        bool from_new = false;
+        bool from_new_aligned = false;
         ~BackingStore();
     };
 

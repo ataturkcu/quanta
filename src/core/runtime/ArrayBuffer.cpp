@@ -49,6 +49,8 @@ constinit thread_local uint64_t ArrayBuffer::detach_epoch_ = 0;
 
 ArrayBuffer::BackingStore::~BackingStore() {
     if (external_release) external_release(data, external_user);
+    else if (from_new_aligned) ::operator delete(data, std::align_val_t(DEFAULT_ALIGNMENT));
+    else if (from_new) ::operator delete(data);
     else ArrayBuffer::deallocate_aligned(data);
 }
 
@@ -107,6 +109,25 @@ std::shared_ptr<ArrayBuffer::BackingStore> ArrayBuffer::make_store(size_t byte_l
         // (Octane's zlib asks for 128 MB and uses a fraction of it); written through, it all became resident.
         // The store is released with free() either way. Where malloc's guaranteed alignment is below DEFAULT_ALIGNMENT (arm64 macOS reports 8), a block
         // that does not meet it is given back for an aligned one, zeroed by hand.
+        // A small one (most typed arrays: a vector, a pixel, a little buffer) comes from operator new, which is mimalloc's, and is zeroed by hand:
+        // the C library's calloc and free were most of what making and collecting one cost.
+        constexpr size_t kSmallStore = 64 * 1024;
+        if (max_byte_length <= kSmallStore) {
+            // (at least DEFAULT_ALIGNMENT bytes: mimalloc aligns a block of that size or more to it)
+            const size_t room = std::max(max_byte_length, DEFAULT_ALIGNMENT);
+            store->data = static_cast<uint8_t*>(::operator new(room, std::nothrow));
+            if (!store->data) throw std::runtime_error("ArrayBuffer allocation failed: out of memory");
+            if (reinterpret_cast<uintptr_t>(store->data) % DEFAULT_ALIGNMENT != 0) {
+                ::operator delete(store->data);
+                store->data = static_cast<uint8_t*>(::operator new(room, std::align_val_t(DEFAULT_ALIGNMENT), std::nothrow));
+                if (!store->data) throw std::runtime_error("ArrayBuffer allocation failed: out of memory");
+                store->from_new_aligned = true;
+            }
+            std::memset(store->data, 0, max_byte_length);
+            store->from_new = true;
+            Heap::note_offheap_bytes(max_byte_length);
+            return store;
+        }
         store->data = static_cast<uint8_t*>(std::calloc(max_byte_length, 1));
         if (!store->data) throw std::runtime_error("ArrayBuffer allocation failed: out of memory");
         if constexpr (alignof(std::max_align_t) < DEFAULT_ALIGNMENT) {
