@@ -17795,7 +17795,7 @@ struct CompileJob {
     CompileJob() = default;
     CompileJob(const CompileJob&) = delete;
     CompileJob& operator=(const CompileJob&) = delete;
-    ~CompileJob() { if (code_mem) platform::unmap(code_mem, code_size); }
+    ~CompileJob() { if (code_mem) release_code(code_mem, code_size); }
 };
 
 inline void Graph::capture_thread() {

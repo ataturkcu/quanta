@@ -2810,6 +2810,140 @@ void Compiler::emit_insn(size_t idx) {
 }
 
 
+#if defined(__linux__) && defined(__x86_64__)
+// Generated code packed into large chunks, each mapped twice from one memfd: once read+execute, where the code runs, and once read+write, where it is
+// written (by a compile thread) and patched (epoch_moved). A unit used to be a mapping of its own: an mmap, an mprotect and an munmap each, the kernel's
+// zeroing of fresh pages, and a page (and an iTLB entry) for every few hundred bytes of code. Freed units' room is reused, coalesced with its neighbours.
+// Off under valgrind (QUANTA_JIT_CODE_ARENA=0 too): its translations follow the executable view, and a write through the other one, or room reused, is
+// nothing it sees.
+namespace code_arena {
+constexpr size_t kChunkBytes = size_t(8) << 20;
+constexpr size_t kAlign = 64;
+constexpr size_t kMaxChunks = 256;
+struct Chunk { uint8_t* rx; uint8_t* rw; size_t size; };
+inline std::mutex& mu() { static std::mutex m; return m; }
+inline Chunk g_chunks[kMaxChunks];
+inline std::atomic<size_t> g_nchunks{0};
+inline std::multimap<size_t, uint8_t*>& free_by_size() { static std::multimap<size_t, uint8_t*> m; return m; }
+inline std::map<uint8_t*, size_t>& free_by_addr() { static std::map<uint8_t*, size_t> m; return m; }
+inline bool under_valgrind() {
+    const char* p = std::getenv("LD_PRELOAD");
+    return p && std::strstr(p, "vgpreload") != nullptr;
+}
+inline std::atomic<int> g_state{-1};    // -1 not asked yet, 0 off, 1 on
+inline bool enabled() {
+    int s = g_state.load(std::memory_order_acquire);
+    if (s < 0) {
+        const char* e = std::getenv("QUANTA_JIT_CODE_ARENA");
+        s = (e && e[0] == '0') || under_valgrind() ? 0 : 1;
+        g_state.store(s, std::memory_order_release);
+    }
+    return s == 1;
+}
+// The chunk that holds `p` (an address in an executable view), or null.
+inline const Chunk* chunk_of(const void* p) {
+    const size_t n = g_nchunks.load(std::memory_order_acquire);
+    const uint8_t* q = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; i++)
+        if (q >= g_chunks[i].rx && q < g_chunks[i].rx + g_chunks[i].size) return &g_chunks[i];
+    return nullptr;
+}
+inline bool owns(const void* p) { return enabled() && chunk_of(p) != nullptr; }
+inline uint8_t* writable(const void* rx) {
+    const Chunk* c = chunk_of(rx);
+    return c ? c->rw + (static_cast<const uint8_t*>(rx) - c->rx) : nullptr;
+}
+inline void put_free(uint8_t* at, size_t n) {
+    auto& byaddr = free_by_addr();
+    auto& bysize = free_by_size();
+    auto drop = [&](uint8_t* a, size_t len) {
+        auto [lo, hi] = bysize.equal_range(len);
+        for (auto it = lo; it != hi; ++it) if (it->second == a) { bysize.erase(it); break; }
+    };
+    auto next = byaddr.lower_bound(at);
+    if (next != byaddr.begin()) {
+        auto prev = std::prev(next);
+        if (prev->first + prev->second == at && chunk_of(prev->first) == chunk_of(at)) {
+            drop(prev->first, prev->second);
+            at = prev->first;
+            n += prev->second;
+            byaddr.erase(prev);
+        }
+    }
+    next = byaddr.lower_bound(at);
+    if (next != byaddr.end() && at + n == next->first && chunk_of(next->first) == chunk_of(at)) {
+        drop(next->first, next->second);
+        n += next->second;
+        byaddr.erase(next);
+    }
+    byaddr[at] = n;
+    bysize.emplace(n, at);
+}
+inline bool add_chunk(size_t need) {
+    const size_t idx = g_nchunks.load(std::memory_order_relaxed);
+    if (idx >= kMaxChunks) return false;
+    const size_t size = std::max(kChunkBytes, (need + kChunkBytes - 1) / kChunkBytes * kChunkBytes);
+    const int fd = static_cast<int>(syscall(SYS_memfd_create, "quanta-jit", 1u /* MFD_CLOEXEC */));
+    if (fd < 0) return false;
+    if (ftruncate(fd, static_cast<off_t>(size)) != 0) { close(fd); return false; }
+    void* rw = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void* rx = rw == MAP_FAILED ? MAP_FAILED : mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+    close(fd);
+    if (rw == MAP_FAILED || rx == MAP_FAILED) {
+        if (rw != MAP_FAILED) munmap(rw, size);
+        return false;
+    }
+    g_chunks[idx] = Chunk{static_cast<uint8_t*>(rx), static_cast<uint8_t*>(rw), size};
+    g_nchunks.store(idx + 1, std::memory_order_release);
+    put_free(static_cast<uint8_t*>(rx), size);
+    return true;
+}
+// Room for `n` bytes of code (rounded to a cache line): its address in the executable view, or null (the arena is turned off for good when the first chunk
+// cannot be made, and the caller maps the code on its own).
+inline uint8_t* take(size_t& n) {
+    n = (n + kAlign - 1) / kAlign * kAlign;
+    std::lock_guard<std::mutex> lock(mu());
+    auto& bysize = free_by_size();
+    auto it = bysize.lower_bound(n);
+    if (it == bysize.end()) {
+        if (!add_chunk(n)) {
+            if (g_nchunks.load(std::memory_order_relaxed) == 0) g_state.store(0, std::memory_order_release);
+            return nullptr;
+        }
+        it = bysize.lower_bound(n);
+        if (it == bysize.end()) return nullptr;
+    }
+    uint8_t* at = it->second;
+    const size_t have = it->first;
+    bysize.erase(it);
+    free_by_addr().erase(at);
+    if (have > n) put_free(at + n, have - n);
+    return at;
+}
+inline void give(void* rx, size_t n) {
+    std::lock_guard<std::mutex> lock(mu());
+    put_free(static_cast<uint8_t*>(rx), n);
+}
+// The writable view's pages are dropped from the page tables now and then (the code stays in the memfd): a page that is in both views is counted twice in
+// the resident size, and the writable one is touched only while code is copied in or patched. (A copy under way when this runs only faults its page back.)
+inline std::atomic<size_t> g_written{0};
+inline void note_written(size_t n) {
+    if (g_written.fetch_add(n, std::memory_order_relaxed) + n < (size_t(1) << 19)) return;
+    g_written.store(0, std::memory_order_relaxed);
+    const size_t k = g_nchunks.load(std::memory_order_acquire);
+    for (size_t i = 0; i < k; i++) madvise(g_chunks[i].rw, g_chunks[i].size, MADV_DONTNEED);
+}
+}  // namespace code_arena
+#endif
+
+// Gives back what map_code mapped (alloc_exec, the units): to the arena, or the mapping of its own.
+inline void release_code(void* mem, size_t size) {
+#if defined(__linux__) && defined(__x86_64__)
+    if (code_arena::owns(mem)) { code_arena::give(mem, size); return; }
+#endif
+    platform::unmap(mem, size);
+}
+
 // Maps `bytes` as read+execute memory of their own. The code starts at a
 // different cache-line offset in each mapping, not always at the page's start:
 // functions that each began on a page boundary would all compete for the same
@@ -2819,6 +2953,19 @@ void Compiler::emit_insn(size_t idx) {
 // (zeroed) as the copy touches them, and the optimizing tier does it on its compile thread. The second, on the thread that runs the code, holds the
 // mapping to the budget and makes it executable (never writable again while it can run).
 bool map_code(const std::vector<uint8_t>& bytes, void*& mem, size_t& size, uint8_t*& start) {
+#if defined(__linux__) && defined(__x86_64__)
+    if (code_arena::enabled()) {
+        size_t n = bytes.size() + 16;
+        if (uint8_t* at = code_arena::take(n)) {
+            std::memcpy(code_arena::writable(at), bytes.data(), bytes.size());
+            code_arena::note_written(n);
+            mem = at;
+            size = n;
+            start = at;
+            return true;
+        }
+    }
+#endif
     static std::atomic<uint32_t> counter{0};
     const size_t page = platform::page_size();
     const size_t lines = page / 64;
@@ -2834,6 +2981,17 @@ bool map_code(const std::vector<uint8_t>& bytes, void*& mem, size_t& size, uint8
     return true;
 }
 bool seal_code(void* mem, size_t size) {
+#if defined(__linux__) && defined(__x86_64__)
+    if (code_arena::owns(mem)) {
+        if (g_cfg.mapped_bytes + size > g_cfg.max_mapped_bytes) { code_arena::give(mem, size); return false; }
+        // (Written by another thread, in room that may have held code this one ran: a serializing instruction before it runs any of it.)
+        unsigned a = 0, b, c = 0, d;
+        __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d) : : "memory");
+        g_cfg.mapped_bytes += size;
+        prof::note_code(mem, size);
+        return true;
+    }
+#endif
     if (g_cfg.mapped_bytes + size > g_cfg.max_mapped_bytes || !platform::make_executable(mem, size)) { platform::unmap(mem, size); return false; }
     g_cfg.mapped_bytes += size;
 #if defined(__linux__) && defined(__x86_64__)
@@ -2959,13 +3117,13 @@ void free_code(JitCode* c) noexcept {
     if (!c) return;
     g_opt_codes.erase(c);
     if (c->mem) {
-        platform::unmap(c->mem, c->mem_size);
+        release_code(c->mem, c->mem_size);
         g_cfg.mapped_bytes -= c->mem_size;
     }
     for (auto& u : c->opt_units) {
         if (!u.mem) continue;      // (given back by the reclaim pass)
         epoch_sites_forget(u.mem);
-        platform::unmap(u.mem, u.mem_size);
+        release_code(u.mem, u.mem_size);
         g_cfg.mapped_bytes -= u.mem_size;
         g_cfg.opt_live_bytes -= u.mem_size;
     }
@@ -3167,6 +3325,9 @@ static thread_local uint64_t g_epoch_seen[7] = {~uint64_t(0), ~uint64_t(0), ~uin
 // The jump written over the no-op at `at` (code at offset `off` of its unit) to the unit's offset `target`.
 inline void epoch_site_jump(uint8_t* at, uint32_t off, uint32_t target) {
     const int32_t rel = static_cast<int32_t>(static_cast<int64_t>(target) - static_cast<int64_t>(off + 5));
+#if defined(__linux__) && defined(__x86_64__)
+    if (uint8_t* rw = code_arena::owns(at) ? code_arena::writable(at) : nullptr) at = rw;
+#endif
     at[0] = 0xE9;
     std::memcpy(at + 1, &rel, 4);
 }
@@ -3238,12 +3399,14 @@ void epoch_moved() noexcept {
         if (!look[k]) continue;
         for (const EpochSiteReg& r : g_epoch_sites[k]) {
             if (epoch_site_holds(r.kind, r.expect)) continue;
+#if defined(__linux__) && defined(__x86_64__)
+            if (code_arena::owns(r.at)) continue;      // (written through the arena's writable view)
+#endif
             const uintptr_t p0 = reinterpret_cast<uintptr_t>(r.at) & ~(page - 1), p1 = (reinterpret_cast<uintptr_t>(r.at) + 4) & ~(page - 1);
             pages.push_back(p0);
             if (p1 != p0) pages.push_back(p1);
         }
     }
-    if (pages.empty()) return;
     std::sort(pages.begin(), pages.end());
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
     for (uintptr_t pg : pages) mprotect(reinterpret_cast<void*>(pg), page, PROT_READ | PROT_WRITE);
@@ -3252,8 +3415,13 @@ void epoch_moved() noexcept {
         std::erase_if(g_epoch_sites[k], [&](const EpochSiteReg& r) {
             if (epoch_site_holds(r.kind, r.expect)) return false;
             const int32_t rel = static_cast<int32_t>(r.target - (r.at + 5));
-            r.at[0] = 0xE9;
-            std::memcpy(r.at + 1, &rel, 4);
+            uint8_t* w = r.at;
+#if defined(__linux__) && defined(__x86_64__)
+            if (uint8_t* rw = code_arena::owns(r.at) ? code_arena::writable(r.at) : nullptr) w = rw;
+#endif
+            uint8_t patch[5] = {0xE9};
+            std::memcpy(patch + 1, &rel, 4);
+            std::memcpy(w, patch, 5);
             return true;
         });
     }
@@ -3540,7 +3708,7 @@ void opt_unit_release(JitCode::OptUnit& u) {
             });
     }
     epoch_sites_forget(u.mem);
-    platform::unmap(u.mem, u.mem_size);
+    release_code(u.mem, u.mem_size);
     g_cfg.mapped_bytes -= u.mem_size;
     g_cfg.opt_live_bytes -= u.mem_size;
     auto rt = std::move(u.rt);
