@@ -152,6 +152,7 @@ public:
         if (!(h_.bm[word].alloc & bit)) return false;
         if (h_.bm[word].mark & bit) return false;
         h_.bm[word].mark |= bit;
+        h_.any_marked = true;
         return true;
     }
 
@@ -166,6 +167,7 @@ public:
         const uint64_t bit = static_cast<uint64_t>(1) << (idx % 64);
         if (!(h_.bm[word].alloc & bit)) return false;
         if (__atomic_load_n(&h_.bm[word].mark, __ATOMIC_RELAXED) & bit) return false;
+        if (!__atomic_load_n(&h_.any_marked, __ATOMIC_RELAXED)) __atomic_store_n(&h_.any_marked, true, __ATOMIC_RELAXED);
         return !(__atomic_fetch_or(&h_.bm[word].mark, bit, __ATOMIC_RELAXED) & bit);
     }
     void clear_remembered_atomic(const void* p) {
@@ -178,6 +180,7 @@ public:
         __atomic_fetch_and(&h_.remembered_bitmap[idx / 64], ~bit, __ATOMIC_RELAXED);
     }
 
+    bool any_marked() const { return h_.any_marked; }
     bool test_mark(const void* p) const {
         const size_t idx = slot_index(p);
         if (idx == SIZE_MAX) return false;
@@ -272,6 +275,10 @@ private:
         bool       pure_origin;
         bool       impure;
         bool       lab_open;
+        // Whether any cell of the block may be marked: set with every mark, cleared with all of them (clear_marks). A block whose cells nothing has
+        // marked since holds no cell a barrier has to record a store into, which the optimizing tier's barrier filter asks first (one byte, not the
+        // cell's slot and mark bit).
+        bool       any_marked;
         uint64_t   remembered_bitmap[kBitmapWords];
         // The cells of a pure block that came to own something to destroy (mark_impure): their destructors are the sweep's work, nobody else's.
         uint64_t   impure_bitmap[kBitmapWords];
@@ -293,6 +300,7 @@ public:
     static constexpr size_t jit_bump_cursor_offset() { return offsetof(Header, bump_cursor); }
     static constexpr size_t jit_free_count_offset() { return offsetof(Header, free_count); }
     static constexpr size_t jit_no_reuse_offset() { return offsetof(Header, no_reuse); }
+    static constexpr size_t jit_any_marked_offset() { return offsetof(Header, any_marked); }
 
 private:
     char*  payload_start()            { return reinterpret_cast<char*>(this) + kHeaderSize; }

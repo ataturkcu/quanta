@@ -602,6 +602,7 @@ struct Config {
     bool root_env_store = true;      // a root's store into its own scope chain goes through the scope nodes its loads use (QUANTA_OPT_ROOT_ENV_STORE)
     bool coalesce_groups = true;     // two slots' whole groups of values are joined when none meets another (QUANTA_OPT_COALESCE_GROUPS)
     bool coalesce_slots = true;     // a phi and its input on the stack share a slot where their real lives do not meet (QUANTA_OPT_COALESCE_SLOTS)
+    bool barrier_block = true;      // QUANTA_OPT_BARRIER_BLOCK=0: the inline barrier filter finds a container's mark bit even in a block with no cell marked
     bool bool_bits = true;          // a bit operation on booleans is an integer operation (QUANTA_OPT_BOOL_BITS)
     bool inline_proto_read = true;  // `F.prototype` of a function with its prototype field set is read inline (QUANTA_OPT_INLINE_PROTO)
     bool forwarder_memo = true;     // `new` of a Class.create forwarder remembers the method it found (QUANTA_OPT_FWD_MEMO)
@@ -915,6 +916,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_ELEM_NONNEG")) c.elem_nonneg = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TYPED_NONNEG")) c.typed_nonneg = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COALESCE_SLOTS")) c.coalesce_slots = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_BARRIER_BLOCK")) c.barrier_block = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COALESCE_GROUPS")) c.coalesce_groups = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ROOT_ENV_STORE")) c.root_env_store = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_BOOL_BITS")) c.bool_bits = std::atoi(e) != 0;
@@ -12194,6 +12196,13 @@ inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
     a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
     a_.cmp32_mem_imm(mem(R11), 0);
     a_.jcc(CC_NE, call);
+    // A block none of whose cells is marked (made since the last major cycle, or that it found nothing live in): the container is not marked either.
+    if (config().barrier_block) {
+        a_.mov(R11, o);
+        a_.and_imm(R11, static_cast<int32_t>(~static_cast<int64_t>(HeapBlock::kBlockSize - 1)));
+        a_.cmp8_mem_imm(mem(R11, static_cast<int32_t>(HeapBlock::jit_any_marked_offset())), 0);
+        a_.jcc(CC_E, back);
+    }
     a_.push(t);
     a_.mov(R11, o);
     a_.and_imm(R11, static_cast<int32_t>(~static_cast<int64_t>(HeapBlock::kBlockSize - 1)));

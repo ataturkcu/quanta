@@ -178,7 +178,7 @@ public:
     static void write_barrier(const void* cell) {
         if (__builtin_expect(!cell, 0)) return;
         if (__builtin_expect(!Heap::any_large_cell().load(std::memory_order_relaxed), 1) &&
-            !HeapBlock::from_cell(cell)->test_mark(cell)) {
+            (!HeapBlock::from_cell(cell)->any_marked() || !HeapBlock::from_cell(cell)->test_mark(cell))) {
             return;
         }
         write_barrier_slow(cell);
