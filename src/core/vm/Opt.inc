@@ -11094,6 +11094,7 @@ private:
 #endif
     }
     std::unique_ptr<DeoptTable> deopt_table_ = std::make_unique<DeoptTable>();
+    std::unordered_map<uint64_t, uint32_t> deopt_const_ix_;     // (emit_deopt_stub: a constant's entry in the table)
     Label deopt_routine_;
 public:
     std::unique_ptr<DeoptTable> take_deopt_table() { return std::move(deopt_table_); }
@@ -12237,8 +12238,11 @@ inline void Emitter::emit_deopt_stub(int32_t state) {
         const bool constant = nd.rep == Rep::F64 ? nd.op == K::ConstF64 : nd.op == K::ConstTagged || nd.op == K::ConstBool || nd.op == K::ConstI32;
         size_t index = 0;
         if (constant) {
-            index = t.constants.size();
-            t.constants.push_back(nd.imm);
+            // (one entry for each value, whichever states name it: a function of tens of thousands of bytes of bytecode names `undefined` and a few
+            // small integers in thousands of its states, and one entry for each mention ran its table past what a slot's index holds)
+            auto [it, fresh] = deopt_const_ix_.try_emplace(nd.imm, static_cast<uint32_t>(t.constants.size()));
+            if (fresh) t.constants.push_back(nd.imm);
+            index = it->second;
         } else if (d < static_cast<int32_t>(split_slot_.size()) && split_slot_[d] >= 0) {
             slot.where = DeoptTable::Stack;       // (a split value: its slot, written when it was made)
             index = static_cast<size_t>(split_slot_[d]);
