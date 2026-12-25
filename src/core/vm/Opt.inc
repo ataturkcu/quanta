@@ -11371,13 +11371,6 @@ inline bool Emitter::allocate() {
         bend_[blk] = p;
         p += 2;
     }
-    const size_t words = (nn + 63) / 64;
-    std::vector<std::vector<uint64_t>> live_in(g_.b.size(), std::vector<uint64_t>(words, 0)),
-                                       live_out(g_.b.size(), std::vector<uint64_t>(words, 0));
-    auto setb = [&](std::vector<uint64_t>& v, int32_t i) { v[i >> 6] |= 1ull << (i & 63); };
-    auto clrb = [&](std::vector<uint64_t>& v, int32_t i) { v[i >> 6] &= ~(1ull << (i & 63)); };
-    auto getb = [&](const std::vector<uint64_t>& v, int32_t i) { return (v[i >> 6] >> (i & 63)) & 1; };
-
     // Operands of a node that matter for liveness (including the values a guard's frame state needs).
     auto for_uses = [&](int32_t id, auto&& fn) {
         const Node& n = g_.n[id];
@@ -11399,6 +11392,26 @@ inline bool Emitter::allocate() {
         }
         return r;
     };
+    // The values that live across a block boundary (used in another block than their own, a phi's operand, a terminator's condition from another block): only
+    // they are in the liveness sets, numbered densely (gidx). A value used only in its own block is live from its definition to its last use there. (A unit of
+    // tens of thousands of nodes, nearly all of them local, made sets of that many bits per block and copied them at every step.)
+    std::vector<int32_t> defblk(nn, -1);
+    for (int32_t blk : order_) for (int32_t id : g_.b[blk].nodes) defblk[id] = blk;
+    std::vector<int32_t> gidx(nn, -1), gids;
+    auto mark_global = [&](int32_t u) { if (u >= 0 && gidx[u] < 0) { gidx[u] = static_cast<int32_t>(gids.size()); gids.push_back(u); } };
+    for (int32_t blk : order_) {
+        for (int32_t id : g_.b[blk].nodes) for_uses(id, [&](int32_t u) { if (defblk[u] != blk) mark_global(u); });
+        const Term& t = g_.b[blk].term;
+        if ((t.kind == T::Branch || t.kind == T::Return || t.kind == T::StepBranch) && t.cond >= 0 && needs_loc(t.cond) && defblk[t.cond] != blk) mark_global(t.cond);
+        for (int32_t s : g_.b[blk].succs) for (int32_t o : phi_operand(s, blk)) mark_global(o);
+    }
+    const size_t words = (gids.size() + 63) / 64;
+    std::vector<std::vector<uint64_t>> live_in(g_.b.size(), std::vector<uint64_t>(words, 0)),
+                                       live_out(g_.b.size(), std::vector<uint64_t>(words, 0));
+    auto setb = [&](std::vector<uint64_t>& v, int32_t id) { const int32_t i = gidx[id]; if (i >= 0) v[i >> 6] |= 1ull << (i & 63); };
+    auto clrb = [&](std::vector<uint64_t>& v, int32_t id) { const int32_t i = gidx[id]; if (i >= 0) v[i >> 6] &= ~(1ull << (i & 63)); };
+    (void)setb; (void)clrb;
+
     // Liveness: what each block uses before defining it (gen) and what it defines (kill) are found once, with the phi operands each predecessor passes
     // on; the fixed point then only ORs and masks words (it walked every node of every block, their frame states included, and made two vectors a block,
     // on every round).
@@ -11409,13 +11422,13 @@ inline bool Emitter::allocate() {
             uint64_t* G = gen.data() + static_cast<size_t>(blk) * words;
             uint64_t* Kl = kill.data() + static_cast<size_t>(blk) * words;
             uint64_t* P = phiout.data() + static_cast<size_t>(blk) * words;
-            auto set1 = [](uint64_t* v, int32_t i) { v[i >> 6] |= 1ull << (i & 63); };
+            auto set1 = [&](uint64_t* v, int32_t id) { const int32_t i = gidx[id]; if (i >= 0) v[i >> 6] |= 1ull << (i & 63); };
             const Term& t = g_.b[blk].term;
             if ((t.kind == T::Branch || t.kind == T::Return || t.kind == T::StepBranch) && t.cond >= 0 && needs_loc(t.cond)) set1(G, t.cond);
             const auto& nodes = g_.b[blk].nodes;
             for (auto nit = nodes.rbegin(); nit != nodes.rend(); ++nit) {
                 const int32_t id = *nit;
-                if (needs_loc(id)) { G[id >> 6] &= ~(1ull << (id & 63)); set1(Kl, id); }
+                if (needs_loc(id) && gidx[id] >= 0) { const int32_t i = gidx[id]; G[i >> 6] &= ~(1ull << (i & 63)); set1(Kl, id); }
                 uses_of(id, [&](int32_t u) { set1(G, u); });
             }
             for (int32_t s : g_.b[blk].succs) for (int32_t o : phi_operand(s, blk)) set1(P, o);
@@ -11451,12 +11464,12 @@ inline bool Emitter::allocate() {
         // (Only the values live at the block's ends are visited, not every value of the unit for every block.)
         for (size_t w = 0; w < words; w++) {
             for (uint64_t bits = live_in[blk][w]; bits; bits &= bits - 1) {
-                const size_t id = w * 64 + static_cast<size_t>(__builtin_ctzll(bits));
+                const int32_t id = gids[w * 64 + static_cast<size_t>(__builtin_ctzll(bits))];
                 start[id] = std::min(start[id], bstart_[blk]);
                 end[id] = std::max(end[id], bstart_[blk]);
             }
             for (uint64_t bits = live_out[blk][w]; bits; bits &= bits - 1) {
-                const size_t id = w * 64 + static_cast<size_t>(__builtin_ctzll(bits));
+                const int32_t id = gids[w * 64 + static_cast<size_t>(__builtin_ctzll(bits))];
                 end[id] = std::max(end[id], bend_[blk]);
             }
         }
@@ -11471,24 +11484,37 @@ inline bool Emitter::allocate() {
     // is refused). Found on real liveness, not on the intervals, which have no holes and so overlap steps they are dead at.
     static const bool spill_step = !std::getenv("QUANTA_OPT_SPILLSTEP") || std::getenv("QUANTA_OPT_SPILLSTEP")[0] != '0';
     std::vector<uint8_t> crosses_step(nn, 0);
+    std::vector<uint8_t> local_live(nn, 0);       // (the block's own values live at this point of the backward walk, listed in locals)
+    std::vector<int32_t> locals;
     for (int32_t blk : order_) {
         std::vector<uint64_t> live = live_out[blk];
+        locals.clear();
+        auto use = [&](int32_t u) {
+            if (gidx[u] >= 0) setb(live, u);
+            else if (!local_live[u]) { local_live[u] = 1; locals.push_back(u); }
+        };
         const Term& t = g_.b[blk].term;
-        if ((t.kind == T::Branch || t.kind == T::Return || t.kind == T::StepBranch) && t.cond >= 0 && needs_loc(t.cond)) setb(live, t.cond);
+        if ((t.kind == T::Branch || t.kind == T::Return || t.kind == T::StepBranch) && t.cond >= 0 && needs_loc(t.cond)) use(t.cond);
         const auto& nodes = g_.b[blk].nodes;
         for (auto nit = nodes.rbegin(); nit != nodes.rend(); ++nit) {
             const int32_t id = *nit;
             if (g_.n[id].op == K::Step && !g_.n[id].light) {
-                std::vector<uint64_t> after = live;
-                clrb(after, id);
                 for (size_t w = 0; w < words; w++) {
-                    if (after[w] && !spill_step) return fail("value live across a step");
-                    for (uint64_t bits = after[w]; bits; bits &= bits - 1) crosses_step[w * 64 + static_cast<size_t>(__builtin_ctzll(bits))] = 1;
+                    uint64_t bits = live[w];
+                    if (gidx[id] >= 0 && static_cast<size_t>(gidx[id] >> 6) == w) bits &= ~(1ull << (gidx[id] & 63));
+                    if (bits && !spill_step) return fail("value live across a step");
+                    for (; bits; bits &= bits - 1) crosses_step[gids[w * 64 + static_cast<size_t>(__builtin_ctzll(bits))]] = 1;
+                }
+                for (int32_t u : locals) {
+                    if (!local_live[u] || u == id) continue;
+                    if (!spill_step) return fail("value live across a step");
+                    crosses_step[u] = 1;
                 }
             }
-            if (needs_loc(id)) clrb(live, id);
-            for_uses(id, [&](int32_t u) { setb(live, u); });
+            if (needs_loc(id)) { if (gidx[id] >= 0) clrb(live, id); else local_live[id] = 0; }
+            for_uses(id, use);
         }
+        for (int32_t u : locals) local_live[u] = 0;
     }
 
     // The same liveness without what frame states keep (a value only a deoptimization reads after its last use): where each value's own uses end. A value
@@ -11508,8 +11534,8 @@ inline bool Emitter::allocate() {
         for (int32_t blk : order_) {
             for (int32_t id : g_.b[blk].nodes) if (needs_loc(id)) rend[id] = std::max(rend[id], pos_[id]);
             for (size_t w = 0; w < words; w++) {
-                for (uint64_t bits = rin[blk][w]; bits; bits &= bits - 1) { const size_t id = w * 64 + static_cast<size_t>(__builtin_ctzll(bits)); rend[id] = std::max(rend[id], bstart_[blk]); }
-                for (uint64_t bits = rout[blk][w]; bits; bits &= bits - 1) { const size_t id = w * 64 + static_cast<size_t>(__builtin_ctzll(bits)); rend[id] = std::max(rend[id], bend_[blk]); }
+                for (uint64_t bits = rin[blk][w]; bits; bits &= bits - 1) { const int32_t id = gids[w * 64 + static_cast<size_t>(__builtin_ctzll(bits))]; rend[id] = std::max(rend[id], bstart_[blk]); }
+                for (uint64_t bits = rout[blk][w]; bits; bits &= bits - 1) { const int32_t id = gids[w * 64 + static_cast<size_t>(__builtin_ctzll(bits))]; rend[id] = std::max(rend[id], bend_[blk]); }
             }
             for (int32_t id : g_.b[blk].nodes) for_real(id, [&](int32_t u) { rend[u] = std::max(rend[u], pos_[id]); });
             const Term& t = g_.b[blk].term;
@@ -11775,7 +11801,7 @@ inline bool Emitter::allocate() {
         auto live_after = [&](int32_t y, int32_t x) {
             const int32_t blk = g_.n[y].blk;
             if (blk < 0 || pos_in_blk[y] < 0) return true;
-            if ((live_out[blk][static_cast<size_t>(x) >> 6] >> (x & 63)) & 1) return true;
+            if (gidx[x] >= 0 && ((live_out[blk][static_cast<size_t>(gidx[x]) >> 6] >> (gidx[x] & 63)) & 1)) return true;
             const Term& t = g_.b[blk].term;
             if ((t.kind == T::Branch || t.kind == T::Return || t.kind == T::StepBranch) && t.cond == x) return true;
             if (!on_stack[x] || !cand_blk[blk]) return true;
