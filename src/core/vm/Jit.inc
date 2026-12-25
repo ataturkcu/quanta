@@ -4067,7 +4067,8 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
                 learned = !kf->plain_failed;
                 kf->plain_failed = true;
             }
-        } else if ((!std::strcmp(kind, "LoadProtoPoly") || !std::strcmp(kind, "LoadPoly") || !std::strcmp(kind, "StorePoly")) && av.poly_retry[{sc, site_in_sc}]++ < opt::config().poly_retries) {
+        } else if ((!std::strcmp(kind, "LoadProtoPoly") || !std::strcmp(kind, "LoadPoly") || !std::strcmp(kind, "StorePoly")) &&
+                   av.poly_retry[{sc, site_in_sc}]++ < (!std::strcmp(kind, "StorePoly") && inlined ? opt::config().store_poly_retries : opt::config().poly_retries)) {
             learned = true;          // (a new receiver shape: the site's feedback now holds it, and the next build speculates on it too)
         } else if (call_guard && opt::config().fallback) {
             learned = av.fallback.insert({sc, site_in_sc}).second || !av.fallback_all;

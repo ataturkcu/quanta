@@ -500,6 +500,7 @@ struct Config {
     bool poly_sets = true;            // QUANTA_OPT_POLY_SETS=0: a polymorphic read after another of the same object still tests the shape
     bool cse_merge = true;            // QUANTA_OPT_CSE_MERGE=0: blocks where paths meet start with nothing known, and polymorphic reads stay so after a shape guard
     uint32_t poly_retries = 2;        // QUANTA_OPT_POLY_RETRIES: builds made again for a polymorphic load that met a new receiver shape before the site is made generic
+    uint32_t store_poly_retries = 0;  // QUANTA_OPT_STORE_POLY_RETRIES: the same for a polymorphic store of an inlined callee (a constructor's, as a rule: see the learning in Jit.inc)
     bool soft_env_store = true;       // QUANTA_OPT_SOFT_ENV_STORE=0: a store into the running scope that misses its slot leaves the unit instead of storing by name
     uint32_t soft_after = 2, soft_bytes = 1000;   // QUANTA_OPT_SOFT_AFTER, _BYTES: rebuilds of a chunk of this size before its units are made cautious
     uint32_t max_epoch_rebuilds = 48;  // QUANTA_OPT_EPOCH_REBUILDS: a chunk's units built again because a global epoch moved
@@ -797,6 +798,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_CONST_PROPS")) c.const_props = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_CSE_MERGE")) c.cse_merge = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_POLY_RETRIES")) c.poly_retries = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_STORE_POLY_RETRIES")) c.store_poly_retries = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_AFTER")) c.soft_after = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_BYTES")) c.soft_bytes = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_EPOCH_REBUILDS")) c.max_epoch_rebuilds = static_cast<uint32_t>(std::atoi(e));
@@ -6958,6 +6960,18 @@ inline void Builder::fuse_concats() {
         default: return false;
         }
     };
+    // (Nothing to fuse without an addition whose left operand is one: the counts below, over every node and every state, are not made for a unit with none.)
+    bool any = false;
+    for (int32_t B : g_.rpo) {
+        for (int32_t id : g_.b[B].nodes) {
+            const Node& nd = g_.n[id];
+            if (!is_add(nd)) continue;
+            const Node& y = g_.n[resolve(nd.a)];
+            if (is_add(y) || (!y.dead && y.op == K::Rt && y.aux == kRtBinary && y.imm2 == kRtConcat3)) { any = true; break; }
+        }
+        if (any) break;
+    }
+    if (!any) return;
     std::vector<uint32_t> uses(g_.n.size(), 0);
     std::vector<uint32_t> state_users(g_.states.size(), 0);
     auto note = [&](int32_t u) { if (u >= 0) uses[resolve(u)]++; };
@@ -12196,12 +12210,13 @@ inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
     a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
     a_.cmp32_mem_imm(mem(R11), 0);
     a_.jcc(CC_NE, call);
-    // A block none of whose cells is marked (made since the last major cycle, or that it found nothing live in): the container is not marked either.
+    // A block none of whose cells is marked (made since the last major cycle, or that it found nothing live in): the container is not marked either, and the
+    // table is told so (the next store into it is settled by the first test).
     if (config().barrier_block) {
         a_.mov(R11, o);
         a_.and_imm(R11, static_cast<int32_t>(~static_cast<int64_t>(HeapBlock::kBlockSize - 1)));
         a_.cmp8_mem_imm(mem(R11, static_cast<int32_t>(HeapBlock::jit_any_marked_offset())), 0);
-        a_.jcc(CC_E, back);
+        a_.jcc(CC_E, seen);
     }
     a_.push(t);
     a_.mov(R11, o);
