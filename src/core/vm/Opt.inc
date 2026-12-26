@@ -743,6 +743,7 @@ struct Config {
     bool box_cold = true;              // QUANTA_OPT_BOX_COLD: BoxF64's NaN/infinity case out of line, one compare with memory
     uint32_t inline_depth = 7;         // QUANTA_OPT_DEPTH (6: Richards' handlers call the scheduler's small methods two levels below the call that picks the handler; 7: one more, which takes in the last of those (Richards -3.9%) and Box2D's vector helpers under its solver's calls (Box2D -7.7%))
     // Below the first level of inlining only small callees go in: large bodies nested inside large bodies cost more in code and in guards that fail than the calls they save.
+    uint32_t deep_leaf_insns = 50;     // QUANTA_OPT_DEEPLEAF: the deep limit for a callee that makes no call (60 and 80 cost GameBoy 2%)
     uint32_t deep_from = 1, deep_insns = 40;       // QUANTA_OPT_DEEPFROM / QUANTA_OPT_DEEPINSNS
     uint32_t inline_recursion = 99;   // QUANTA_OPT_RECUR: how many times a function may stand inside itself in the chain of inlined calls (the root counts)
     uint32_t inline_vars = 150;       // variables the inlined callees add (the deopt scratch buffer is sized to them)
@@ -836,6 +837,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_INT32")) c.int32 = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_DEEPFROM")) c.deep_from = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_DEEPINSNS")) c.deep_insns = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_DEEPLEAF")) c.deep_leaf_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_DEPTH")) c.inline_depth = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_BOX_COLD")) c.box_cold = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_POLY_NEWEST")) c.poly_newest = std::atoi(e) != 0;
@@ -1287,6 +1289,7 @@ private:
     bool call_fn_ok(int32_t fi, const Insn& in) const;
     bool numeric_arg(int32_t x) { const Node& nd = g_.n[resolve(x)]; return nd.rep != Rep::Bool && nd.rep != Rep::I32 && nd.op != K::ConstTagged; }
     bool inline_scan(const Function* fn, const BytecodeChunk& c, uint32_t& insns);
+    uint32_t scan_calls_ = 0;          // the calls the last inline_scan found in the body
     bool expand_inline(int32_t blk, std::vector<int32_t>& added);
     bool inline_enter(const Insn& in, int32_t callee, bool& ended);
     bool inline_define(const Insn& in, int32_t ci, int32_t fv, bool guard);
@@ -4203,7 +4206,10 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
             if (static_cast<Op>(in.op) == Op::CallViaFunctionCall && !via_call_pristine_in(*P.chunk, in.pc, Value(fn))) return no(14);
             uint32_t n = 0;
             if (!inline_scan(fn, c, n)) return no(11);
-            if (thunk_root ? n > config().thunk_insns : (n > config().inline_insns || (depth >= config().deep_from && n > (cs.n > 1 ? std::max(config().deep_insns, config().poly_deep_insns) : config().deep_insns)))) { if (config().log) std::fprintf(stderr, "[scan] too-big %u\n", n); return no(11); }
+            // (A callee that calls nothing loses nothing by being inlined deep, so it may be larger there: one that calls would have its own callees inlined
+            // within the deep budget, where in a unit of its own they get the whole one.)
+            const uint32_t deep_lim = cs.n > 1 ? std::max(config().deep_insns, config().poly_deep_insns) : (scan_calls_ == 0 ? std::max(config().deep_insns, config().deep_leaf_insns) : config().deep_insns);
+            if (thunk_root ? n > config().thunk_insns : (n > config().inline_insns || (depth >= config().deep_from && n > deep_lim))) { if (config().log) std::fprintf(stderr, "[scan] too-big %u\n", n); return no(11); }
             if (thunk_root && n > config().inline_insns) g_.thunk_big = true;
             poly_total += n;
             out.push_back(fn);
@@ -5051,9 +5057,12 @@ inline bool Builder::inline_scan(const Function* scan_fn, const BytecodeChunk& c
     const uint8_t* code = c.code.data();
     const uint32_t size = static_cast<uint32_t>(c.code.size());
     insns = 0;
+    scan_calls_ = 0;
     for (uint32_t pc = 0; pc < size;) {
         if (code[pc] >= static_cast<uint8_t>(Op::kCount)) return false;
         const Op op = static_cast<Op>(code[pc]);
+        if (op == Op::Call || op == Op::CallResolved || op == Op::Construct || op == Op::CallViaFunctionCall || op == Op::CallViaFunctionApply ||
+            op == Op::CallSpread || op == Op::ConstructSpread || op == Op::CallViaFunctionCallWide || op == Op::CallViaFunctionApplyWide) scan_calls_++;
         if (op_unsupported(op)) { if (config().log) std::fprintf(stderr, "[scan] op %s in %s\n", op_name(op), scan_fn ? scan_fn->get_name().c_str() : "?"); return false; }      // (a throw is allowed: the block that ends in one is a cold block, see make_instance)
         if (op == Op::CreateArguments) return false;      // (it reads the frame's own arguments: an inlined copy has no frame)
         const uint32_t len = 1 + static_cast<uint32_t>(op_operand_bytes(op));
