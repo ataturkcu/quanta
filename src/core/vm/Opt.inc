@@ -489,6 +489,7 @@ struct Config {
     bool store_forward = true;        // QUANTA_OPT_STORE_FORWARD=0: a read of a slot just stored is made again instead of being the value stored
     bool thread_bools = true;         // QUANTA_OPT_THREAD_BOOLS=0: `if (a || b)` makes the boolean and branches on it, instead of each way going straight to its side
     bool forward_jumps = true;        // QUANTA_OPT_FORWARD_JUMPS=0: a jump to a block that only jumps on goes there first
+    bool num_mem = true;              // QUANTA_OPT_NUM_MEM=0: a number check of a slot or element just read is made on the value in a register, not on the word in memory
     bool push_lean = true;            // QUANTA_OPT_PUSH_LEAN=0: the inline push works the element's address out in three steps and reads the count again
     bool poly_thread = true;          // QUANTA_OPT_POLY_THREAD=0: a case of a method read by receiver shape goes to the polymorphic call's first test, not past every test it decides
     bool instanceof_noproxy = true;   // QUANTA_OPT_INSTANCEOF_NOPROXY=0: the inline `instanceof` of a known F asks each object on the chain whether it is a proxy even when none was ever made
@@ -837,6 +838,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF_NOPROXY")) c.instanceof_noproxy = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_POLY_THREAD")) c.poly_thread = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_PUSH_LEAN")) c.push_lean = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_NUM_MEM")) c.num_mem = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FORWARD_JUMPS")) c.forward_jumps = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_STORE_FORWARD")) c.store_forward = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_CONST_PROPS")) c.const_props = e[0] != '0';
@@ -11042,6 +11044,10 @@ private:
     void emit_native_entry();
     void emit_native_tail(Label& restore);
     std::vector<int32_t> fused_cmp_;       // per block: the integer comparison its branch is made of (emitted by the branch, not as a value), or -1
+    // CheckNum of a slot or element read whose only use it is, right after the read: the check is made on the word in memory and the double loaded from there,
+    // so the tagged value never needs a register (config().num_mem). num_from_[check] is the read, num_skip_[read] says it is not emitted on its own.
+    std::vector<int32_t> num_from_;
+    std::vector<uint8_t> num_skip_;
     // An IsFn of a method read from a prototype by receiver shape, when every shape's method is a known function (LoadProtoPoly kinds 1 and 3, or absent): the
     // boxed functions among them that pass the test. Comparing the read value against those words is the test (the read gives nothing else, or leaves).
     bool isfn_consts(const Node& n, std::vector<uint64_t>& bits) const {
@@ -11061,6 +11067,7 @@ private:
     }
     std::vector<int32_t> fused_not_;       // per block: the NotBool between that comparison and the branch (the branch goes the other way; emitted by nothing), or -1
     void compute_fusion();
+    void prepare_num_mem();
 
     bool fail(const char* w) { if (!why_) why_ = w; return false; }
     Label& new_label() { labels_.emplace_back(); return labels_.back(); }
@@ -13369,6 +13376,74 @@ inline void Emitter::emit_node(int32_t id) {
         return;
     }
     case K::CheckNum: {
+#if !defined(QUANTA_JIT_ARCH_A64)
+        if (num_from_[id] >= 0) {
+            // The read's word is checked where it lies (its top 16 bits, as a signed number, below the tags': the same test as against tag_floor) and
+            // loaded as the double. NaN and the infinities (tags of their own) are told apart from the rest out of line, from the word.
+            const Node& ld = g_.n[num_from_[id]];
+            Mem m;
+            if (ld.op == K::LoadSlot) {
+                const Reg bf = use_g(ld.b, RCX);
+                if (bf != RDX) a_.mov(RDX, bf);
+                m = mem(RDX, static_cast<int32_t>(ld.aux * sizeof(Value)));
+            } else {
+                const Reg o = use_g(ld.a, RAX);
+                const Reg i = use_g(ld.b, RCX);
+                a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                if (ld.imm2 != kInBounds) {
+                    a_.cmp32_load(i, mem(RDX, -static_cast<int32_t>(JitObjectLayout::kExtrasBack) + static_cast<int32_t>(JitObjectLayout::kElementsLengthOff)));
+                    // (the read's own guard, under its own kind and origin: what is learned is about the read)
+                    const K saved_op = cur_op_;
+                    const uint32_t saved_origin = cur_origin_;
+                    cur_op_ = K::LoadElem;
+                    cur_origin_ = 0;
+                    if (ld.state >= 0 && ld.ofn >= 0) {
+                        auto [it, fresh] = origin_index_.try_emplace({ld.ofn, ld.opc}, static_cast<uint32_t>(guard_origins.size()) + 1);
+                        if (fresh) guard_origins.push_back({ld.ofn, ld.opc});
+                        cur_origin_ = it->second;
+                    }
+                    Label& bl = deopt_label(ld.state);
+                    cur_op_ = saved_op;
+                    cur_origin_ = saved_origin;
+                    a_.jcc(CC_AE, bl);
+                }
+                if (i != RCX) a_.mov32(RCX, i);
+                a_.neg64(RCX);
+                m = mem_idx(RDX, RCX, 8, -static_cast<int32_t>(JitObjectLayout::kElementBase * sizeof(Value)));
+            }
+            const Xmm d = def_x(id, XMM0);
+            Label& cold = new_label();
+            Label& back = new_label();
+            Mem top = m;
+            top.disp += 6;
+            a_.cmp16_mem_imm16(top, 0x7FF0);
+            a_.jcc(CC_GE, cold);
+            a_.movsd_load(d, m);
+            a_.bind(back);
+            commit_x(id, d);
+            Label* dl = &deopt_label(n.state);
+            if (!num_stub_) num_stub_ = &new_label();
+            const int32_t rd = num_from_[id];
+            cold_.push_back([this, m, d, rd, &cold, &back, dl]() {
+                a_.bind(cold);
+                a_.mov_load(R11, m);
+                a_.mov(RCX, R11);
+                a_.call(*num_stub_);      // (keeps RCX and R11)
+                Label& other = new_label();
+                a_.jcc(CC_NE, other);
+                a_.movapd(d, XMM15);
+                a_.jmp(back);
+                // Not a number: the state the check leaves by holds the read, which has its place but was never written there.
+                a_.bind(other);
+                const Loc& l = loc_[rd];
+                if (l.kind == kGpr) a_.mov(static_cast<Reg>(l.reg), R11);
+                else if (l.kind == kStack) a_.mov_store(slot_mem(l), R11);
+                if (rd < static_cast<int32_t>(split_slot_.size()) && split_slot_[rd] >= 0) a_.mov_store(mem(RSP, split_slot_[rd] * 8), R11);
+                a_.jmp(*dl);
+            });
+            return;
+        }
+#endif
         const Reg s = use_g(n.a, RAX);
         const Xmm d = def_x(id, XMM0);
         Label& cold = new_label();
@@ -18612,7 +18687,63 @@ inline void Emitter::emit_native_tail(Label& restore_full) {
 #endif
 }
 
+// Before the registers are given out: a CheckNum right after the slot or element read it checks, where nothing else reads the read but deoptimization states,
+// is made on the word in memory (num_from_ / num_skip_). The states after the check name the checked double instead of the read (it is a number there, and
+// a number's double is its tagged word); the check's own state keeps the read, whose place the check's out-of-line side fills before it leaves.
+inline void Emitter::prepare_num_mem() {
+    num_from_.assign(g_.n.size(), -1);
+    num_skip_.assign(g_.n.size(), 0);
+#if !defined(QUANTA_JIT_ARCH_A64)
+    if (!config().num_mem) return;
+    std::vector<uint32_t> uses(g_.n.size(), 0);
+    std::vector<uint32_t> state_users(g_.states.size(), 0);
+    auto count = [&](int32_t x) { if (x >= 0) uses[x]++; };
+    for (int32_t blk : g_.rpo) {
+        for (int32_t id : g_.b[blk].nodes) {
+            const Node& nd = g_.n[id];
+            if (nd.dead) continue;
+            count(nd.a); count(nd.b); count(nd.c);
+            for (int32_t o : nd.ins) count(o);
+            if (nd.state >= 0) state_users[nd.state]++;
+        }
+        const Term& t = g_.b[blk].term;
+        if (t.cond >= 0) count(t.cond);
+    }
+    std::vector<std::pair<int32_t, int32_t>> pairs;      // (read, check)
+    for (int32_t blk : g_.rpo) {
+        int32_t prev = -1;
+        for (int32_t id : g_.b[blk].nodes) {
+            const Node& nd = g_.n[id];
+            if (nd.dead) continue;
+            if (nd.op == K::CheckNum && prev >= 0 && nd.a == prev && uses[prev] == 1 && nd.state >= 0) {
+                const Node& ld = g_.n[prev];
+                if ((ld.op == K::LoadSlot && ld.b >= 0) || ld.op == K::LoadElem) pairs.push_back({prev, id});
+            }
+            prev = id;
+        }
+    }
+    if (pairs.empty()) return;
+    std::vector<int32_t> to(g_.n.size(), -1);
+    std::vector<int32_t> own(g_.n.size(), -1);
+    for (auto [l, c] : pairs) {
+        // (Another guard after the check that leaves through the same state reads the check's double, as later states do: the check gets a copy of its own
+        // that keeps the read. Nothing before the read can share a state that names it.)
+        const int32_t st = g_.n[c].state;
+        if (state_users[st] > 1 + (g_.n[l].state == st ? 1u : 0u)) {
+            State copy = g_.states[st];
+            g_.states.push_back(std::move(copy));
+            g_.n[c].state = static_cast<int32_t>(g_.states.size() - 1);
+        }
+        to[l] = c; own[l] = g_.n[c].state; num_from_[c] = l; num_skip_[l] = 1;
+    }
+    for (size_t si = 0; si < g_.states.size(); si++)
+        for (auto& [v, d] : g_.states[si].defs)
+            if (d >= 0 && to[d] >= 0 && own[d] != static_cast<int32_t>(si)) d = to[d];
+#endif
+}
+
 inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint32_t, uint32_t>>& entries) {
+    prepare_num_mem();
     if (!allocate()) return false;
     compute_fusion();
     blk_label_.assign(g_.b.size(), nullptr);
@@ -18656,6 +18787,7 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
         for (int32_t id : g_.b[blk].nodes) {
             if (g_.n[id].dead) continue;
             if (id == fused_cmp_[blk] || id == fused_not_[blk]) continue;
+            if (num_skip_[id]) continue;      // (made by the CheckNum after it)
             switch (g_.n[id].op) {
             case K::FrameOp:
             case K::CallFn: case K::Rt: case K::CallNative: case K::NewLiteral: case K::NewArray: case K::NewArrayConst: case K::DefineElem: case K::NewObject: case K::NewEnv: case K::NewClosure: case K::NewBlockEnv: case K::AdvanceEnv: case K::IterElem: case K::CheckIterArray: case K::LoadEnvName: case K::InitEnvName: case K::StoreEnvName:
