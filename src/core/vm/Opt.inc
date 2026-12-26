@@ -535,6 +535,7 @@ struct Config {
     uint32_t inline_total = 1500;      // all the callees of one unit together
     bool thunk_env = true;              // a native thunk inlines environment-mode callees too (QUANTA_OPT_THUNK_ENV)
     bool thunk_warm = true;             // a native thunk compiles its callee's cold blocks too (QUANTA_OPT_THUNK_WARM)
+    uint32_t thunk_max_regs = 96;      // QUANTA_OPT_THUNK_REGS: the most registers a native thunk's own callee may have (another inlined callee: kInlineMaxRegs)
     uint32_t thunk_insns = 3000;       // a native thunk's own callee (the whole of the unit: no larger than the callee's own unit would be)
     bool inline_new = true;            // QUANTA_OPT_INLINE_NEW=0: `new F` always calls helper_new_object
     bool const_new = true;             // QUANTA_OPT_CONST_NEW=0: `new` of a constant constructor pushes it for the inline path too
@@ -745,6 +746,7 @@ struct Config {
     bool dense_null_fault = true;      // QUANTA_OPT_DENSE_NULL_FAULT=0: CheckDense tests the butterfly for null instead of letting the flags' read fault
     bool eq_tag_lean = true;           // QUANTA_OPT_EQ_LEAN=0: a same-bits comparison materializes a constant undefined and sets its answer through RAX
     bool this_bindings = true;         // QUANTA_OPT_THIS_BINDINGS=0: value numbering forgets the frame's `this` at any store, as for memory
+    bool no_cold_sites = true;         // QUANTA_OPT_NO_COLD_SITES=0: a call in a block translated as a trap is inlined all the same (its callee's blocks are reached only from the trap)
     bool elem_bfly = true;             // QUANTA_OPT_ELEM_BFLY=0: value numbering forgets array lengths and elements at any store, as for memory
     bool box_cold = true;              // QUANTA_OPT_BOX_COLD: BoxF64's NaN/infinity case out of line, one compare with memory
     uint32_t inline_depth = 7;         // QUANTA_OPT_DEPTH (6: Richards' handlers call the scheduler's small methods two levels below the call that picks the handler; 7: one more, which takes in the last of those (Richards -3.9%) and Box2D's vector helpers under its solver's calls (Box2D -7.7%))
@@ -848,6 +850,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DEPTH")) c.inline_depth = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_BOX_COLD")) c.box_cold = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ELEM_BFLY")) c.elem_bfly = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_NO_COLD_SITES")) c.no_cold_sites = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_THIS_BINDINGS")) c.this_bindings = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_EQ_LEAN")) c.eq_tag_lean = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_DENSE_NULL_FAULT")) c.dense_null_fault = std::atoi(e) != 0;
@@ -894,6 +897,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_WARM")) c.thunk_warm = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_ENV")) c.thunk_env = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_INSNS")) c.thunk_insns = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_THUNK_REGS")) c.thunk_max_regs = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_CHARCODE")) c.inline_charcode = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_MEGA_PROBE")) c.proto_mega_probe = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_FRONT")) c.mega_front = std::atoi(e) != 0;
@@ -1228,7 +1232,7 @@ private:
     // The definition of `v` as an operand: loads it if it is the memory state.
     int32_t value(uint32_t v) {
         int32_t d = resolve(read_var(v, cb_));
-        if (d == kMem && v > g_.acc_var) { if (config().log) std::fprintf(stderr, "[opt] inlined var %u (var_base %u, cf %d, params %u) read before set at pc %u\n", v, F().var_base, cf_, (unsigned)F().chunk->parameter_count, cur_pc_); fail("an inlined variable read before it was set"); return emit(K::ConstTagged, Rep::Tagged, -1, -1, 0, 0); }
+        if (d == kMem && v > g_.acc_var) { if (config().log) { std::fprintf(stderr, "[opt] inlined var %u (var_base %u, cf %d, params %u) read before set at pc %u (block %d, entry %d, parent %d, call pc %u; preds", v, F().var_base, cf_, (unsigned)F().chunk->parameter_count, cur_pc_, cb_, F().entry_block, F().parent, F().call_pc); for (int32_t p : g_.b[cb_].preds) std::fprintf(stderr, " %d(f%d k%d)", p, g_.b[p].func, g_.b[p].poly_kind); std::fprintf(stderr, ")\n"); } fail("an inlined variable read before it was set"); return emit(K::ConstTagged, Rep::Tagged, -1, -1, 0, 0); }
         if (d == kMem) {
             d = (v == g_.acc_var) ? emit(K::LoadAcc, Rep::Tagged, -1, -1, 0, memver_[v]) : emit(K::LoadReg, Rep::Tagged, -1, -1, v, memver_[v]);
             write_var(v, cb_, d);
@@ -1283,7 +1287,18 @@ private:
     // ---- inlining ----
     bool inline_targets(int32_t fi, const Insn& in, std::vector<Function*>& out);
     bool ctor_plan(Function* fn, Graph::CtorPlan& plan, uint32_t& insns, bool make_desc);
+    uint32_t scan_max_regs_ = 0;      // (inline_scan's register limit above kInlineMaxRegs, for a native thunk's own callee)
     bool block_is_cold(int32_t fi, int32_t blk) const;
+    // Whether a block is translated as a trap (a cold block: never executed, so reaching it leaves through the deopt path). (A native thunk's own callee is the unit's
+    // whole body: its cold blocks are compiled as well, generically where there is nothing to go by. Left as traps, each one the body met would throw the thunk away and
+    // build it again.)
+    bool block_traps(int32_t blk) const {
+        const Block& B0 = g_.b[blk];
+        if (!B0.cold || B0.first_insn < 0) return false;
+        const Func& fn = g_.funcs[B0.func];
+        const bool thunk_body = g_.native_thunk && g_.thunk_big && B0.func != 0 && fn.parent == 0 && config().thunk_warm;
+        return !thunk_body && !(B0.func != 0 && avoid_ && !avoid_->warm_in.empty() && avoid_->warm_in.count({fn.chunk, fn.insns[B0.first_insn].pc}));
+    }
     bool native_call(const Insn& in);
     bool array_ctor_call(const Insn& in);
     bool native_by_rules(Function* fn, int32_t callee_node, Function* check_fn, int32_t this_node, uint32_t start, uint32_t argc, const std::function<void()>& pre);
@@ -4067,8 +4082,7 @@ inline bool Builder::translate_block(int32_t blk) {
     }
     // (A native thunk's own callee is the unit's whole body: its cold blocks are compiled as well, generically where there is nothing to go by. Left as traps, each one
     // the body met would throw the thunk away and build it again.)
-    const bool thunk_body = g_.native_thunk && g_.thunk_big && cf_ != 0 && F().parent == 0 && config().thunk_warm;
-    if (B0.cold && !thunk_body && !(cf_ != 0 && avoid_ && !avoid_->warm_in.empty() && avoid_->warm_in.count({F().chunk, F().insns[B0.first_insn].pc}))) {
+    if (block_traps(blk)) {
         // Never executed: reaching it means the speculation was wrong; leave through the deopt path (which, in a callee,
         // rebuilds the interpreter frames).
         begin_op(F().insns[B0.first_insn].pc);
@@ -4236,7 +4250,11 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
             // `fn.call(...)` is the call of fn only while `call` is still Function.prototype.call (the unit checks that again: the epochs and fn's shape).
             if (static_cast<Op>(in.op) == Op::CallViaFunctionCall && !via_call_pristine_in(*P.chunk, in.pc, Value(fn))) return no(14);
             uint32_t n = 0;
-            if (!inline_scan(fn, c, n)) return no(11);
+            // (A native thunk's own callee is the whole of its unit, as it would be in a unit of its own: it may have as many registers as such a unit's root.)
+            scan_max_regs_ = thunk_root ? config().thunk_max_regs : 0;
+            const bool scanned = inline_scan(fn, c, n);
+            scan_max_regs_ = 0;
+            if (!scanned) return no(11);
             // (A callee that calls nothing loses nothing by being inlined deep, so it may be larger there: one that calls would have its own callees inlined
             // within the deep budget, where in a unit of its own they get the whole one.)
             const uint32_t deep_lim = cs.n > 1 ? std::max(config().deep_insns, config().poly_deep_insns) : (scan_calls_ == 0 ? std::max(config().deep_insns, config().deep_leaf_insns) : config().deep_insns);
@@ -5084,7 +5102,7 @@ inline bool Builder::ctor_plan(Function* fn, Graph::CtorPlan& plan, uint32_t& in
 
 inline bool Builder::inline_scan(const Function* scan_fn, const BytecodeChunk& c, uint32_t& insns) {
     if (c.handlers && !c.handlers->empty()) { if (config().log) std::fprintf(stderr, "[scan] try-handlers\n"); return false; }
-    if (c.register_count > kInlineMaxRegs) { if (config().log) std::fprintf(stderr, "[scan] too-many-regs %u\n", unsigned(c.register_count)); return false; }
+    if (c.register_count > std::max<uint32_t>(kInlineMaxRegs, scan_max_regs_)) { if (config().log) std::fprintf(stderr, "[scan] too-many-regs %u\n", unsigned(c.register_count)); return false; }
     const uint8_t* code = c.code.data();
     const uint32_t size = static_cast<uint32_t>(c.code.size());
     insns = 0;
@@ -5859,6 +5877,8 @@ inline bool Builder::build(const std::vector<uint32_t>& entry_pcs, size_t max_in
             // returns go there.
             const int32_t cont = fn.block_at[pc + fn.insns[B.last_insn].len];
             if (cont < 0 || cont >= static_cast<int32_t>(reach.size()) || !reach[cont]) return false;
+            // A block translated as a trap never makes its call: a callee inlined there would be entered with nothing defining its variables.
+            if (config().no_cold_sites && block_traps(b)) return false;
             for (auto& cd : fn.cand) if (cd.first == pc) return true;
             return false;
         };
