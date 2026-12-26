@@ -739,7 +739,7 @@ struct Config {
     // the one whose cost is the call itself (Richards' task.run, four handlers of about sixty instructions each called two million times): inlined, it is a few checks.
     uint32_t poly_deep_insns = 100;
     bool box_cold = true;              // QUANTA_OPT_BOX_COLD: BoxF64's NaN/infinity case out of line, one compare with memory
-    uint32_t inline_depth = 6;         // QUANTA_OPT_DEPTH (6: Richards' handlers call the scheduler's small methods two levels below the call that picks the handler)
+    uint32_t inline_depth = 7;         // QUANTA_OPT_DEPTH (6: Richards' handlers call the scheduler's small methods two levels below the call that picks the handler; 7: one more, which takes in the last of those (Richards -3.9%) and Box2D's vector helpers under its solver's calls (Box2D -7.7%))
     // Below the first level of inlining only small callees go in: large bodies nested inside large bodies cost more in code and in guards that fail than the calls they save.
     uint32_t deep_from = 1, deep_insns = 40;       // QUANTA_OPT_DEEPFROM / QUANTA_OPT_DEEPINSNS
     uint32_t inline_recursion = 99;   // QUANTA_OPT_RECUR: how many times a function may stand inside itself in the chain of inlined calls (the root counts)
