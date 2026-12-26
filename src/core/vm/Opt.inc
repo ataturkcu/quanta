@@ -751,6 +751,8 @@ struct Config {
     bool entry_pairs = true;           // QUANTA_OPT_ENTRY_PAIRS=0: a native entry copies its arguments one at a time
     bool mega_pinned = true;           // QUANTA_OPT_MEGA_PINNED=0: every entry of the table of calls at sites of many callees lapses at the next collection
     bool mega_keep = true;             // QUANTA_OPT_MEGA_KEEP=0: making a thunk empties that table too (letting one go always does)
+    bool new_thunk_by_fn = true;       // QUANTA_OPT_NEW_THUNK_BY_FN=0: a construction's native thunk is made for the constructor's code, as a call's is
+    uint32_t new_thunks_per_code = 24; // QUANTA_OPT_NEW_THUNKS: the most construction thunks one code is given (one per constructor that shares it)
     bool elem_bfly = true;             // QUANTA_OPT_ELEM_BFLY=0: value numbering forgets array lengths and elements at any store, as for memory
     bool box_cold = true;              // QUANTA_OPT_BOX_COLD: BoxF64's NaN/infinity case out of line, one compare with memory
     uint32_t inline_depth = 7;         // QUANTA_OPT_DEPTH (6: Richards' handlers call the scheduler's small methods two levels below the call that picks the handler; 7: one more, which takes in the last of those (Richards -3.9%) and Box2D's vector helpers under its solver's calls (Box2D -7.7%))
@@ -854,6 +856,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DEPTH")) c.inline_depth = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_BOX_COLD")) c.box_cold = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ELEM_BFLY")) c.elem_bfly = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_NEW_THUNK_BY_FN")) c.new_thunk_by_fn = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_NEW_THUNKS")) c.new_thunks_per_code = static_cast<uint32_t>(std::max(1, std::min(200, std::atoi(e))));
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_PINNED")) c.mega_pinned = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_KEEP")) c.mega_keep = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_SLIM_FALLS")) c.slim_falls = std::atoi(e) != 0;
@@ -9279,7 +9283,11 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
             uint8_t& nstate = is_new ? nch->native_new_state : nch->native_state;
             uint16_t& ncalls = is_new ? nch->native_new_calls : nch->native_calls;
             uint8_t& nmade = is_new ? nch->native_new_made : nch->native_made;
-            const void* id = nc0->uses_lookup_cache ? static_cast<const void*>(fn) : static_cast<const void*>(ex);
+            // (A construction's thunk is made for the constructor itself: the object it makes, its prototype and the method a forwarder calls are the function's own, and
+            // several constructors share one code -- every class a `Class.create()` makes is the same forwarder.)
+            const bool by_fn = nc0->uses_lookup_cache || (is_new && config().new_thunk_by_fn);
+            const void* id = by_fn ? static_cast<const void*>(fn) : static_cast<const void*>(ex);
+            const uint8_t made_max = is_new && config().new_thunk_by_fn ? static_cast<uint8_t>(config().new_thunks_per_code) : 3;
             const uint64_t key = ((reinterpret_cast<uint64_t>(id) << 3) ^ argc) ^ (is_new ? 0x8000000000000000ull : 0);
             NativeThunkFront& front = native_thunk_front_slot(key);
             auto it = g_native_thunks.end();
@@ -9293,7 +9301,7 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                 // (A thunk of a closure is no use to the next closure of the same code: a program that makes closures all the time gets a few thunks per function.)
                 if (nstate == 0 && ++ncalls >= g_native_at) {
                     ncalls = 0;
-                    if (nmade >= 3) { nstate = 2; const_cast<BytecodeChunk*>(nc0)->native_off |= is_new ? 2 : 1; }
+                    if (nmade >= made_max) { nstate = 2; const_cast<BytecodeChunk*>(nc0)->native_off |= is_new ? 2 : 1; }
                     else {
                         nmade++;
                         nstate = 1;
@@ -9303,13 +9311,13 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                             if (!g_native_thunks[key] || (!g_native_thunks[key]->ok && !g_native_thunks[key]->building)) { nstate = 2; const_cast<BytecodeChunk*>(nc0)->native_off |= is_new ? 2 : 1; }       // (nothing to look for any more)
                         }
                     }
-                } else if (nstate == 1 && nmade < 3 && ++ncalls >= g_native_at) {
+                } else if (nstate == 1 && nmade < made_max && ++ncalls >= g_native_at) {
                     // another closure of the code, hot as well
                     ncalls = 0;
                     nmade++;
                     if (!g_native_thunks.count(key)) { g_native_thunks[key].reset(native_thunk_make(*f, fn, th, args, argc, is_new)); native_thunk_front_clear(!config().mega_keep); }
                 }
-                else if (nstate == 1 && nmade >= 3 && !is_new && nc0->direct) {
+                else if (nstate == 1 && nmade >= made_max && !is_new && nc0->direct) {
                     // Every thunk this code will have is made: a closure without one is called the stub's way from now on, not the helper's (its thunk is
                     // looked for here no more; one that has a thunk still gets it from the call sites that cached it).
                     const_cast<BytecodeChunk::DirectCall*>(nc0->direct)->no_thunk = true;
@@ -9337,7 +9345,7 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                     // run by this unit). The thunk of a code shared by closures holds up to 64 of them; more go through the helper.
                     // A callee whose entry stands on its code alone (the thunk's key is its executable), at a site that has bound one way already: a code way, so that
                     // the closures the same code makes at every call (each a new identity) find the entry without this helper.
-                    if (!have && w > 0 && !nc0->uses_lookup_cache && config().code_ways) {
+                    if (!have && w > 0 && !by_fn && config().code_ways) {
                         for (int k = 0; k < JitCallIC::kCodeWays; k++) if (ic->fn_bits[JitCallIC::kWays + k] == reinterpret_cast<uint64_t>(ex)) have = true;
                         int cw = 0;
                         while (cw < JitCallIC::kCodeWays && ic->fn_bits[JitCallIC::kWays + cw] != 0) cw++;
