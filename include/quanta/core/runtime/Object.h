@@ -792,6 +792,9 @@ public:
     bool delete_element(uint32_t index);
     
     std::vector<std::string> get_own_property_keys() const;
+    // The same without the integer indices: a host that shows an array's elements on its own and the rest of its keys (a console) does not make a string of
+    // each of ten million elements to throw them away.
+    std::vector<std::string> get_own_named_property_keys() const;
     std::vector<std::string> get_enumerable_keys() const;
     // Only Function overrides this -- out-of-line in Object.cpp.
     std::vector<std::string> get_internal_property_keys() const;
@@ -1154,7 +1157,7 @@ protected:
     Value get_property_default(const std::string& key) const;
     bool set_property_default(const std::string& key, const Value& value, PropertyAttributes attrs = PropertyAttributes::Default);
     bool delete_property_default(const std::string& key);
-    std::vector<std::string> get_own_property_keys_default() const;
+    std::vector<std::string> get_own_property_keys_default(bool with_indices = true) const;
     std::vector<std::string> get_enumerable_keys_default() const;
     PropertyDescriptor get_property_descriptor_default(const std::string& key) const;
     bool set_property_descriptor_default(const std::string& key, const PropertyDescriptor& desc);

@@ -1031,6 +1031,8 @@ private:
     ValueList roots_;
 };
 PropertyList InspectProperties(Context& ctx, const Value& object);
+// The same without the integer-indexed properties (an array's elements), which are not made into keys at all.
+PropertyList InspectNamedProperties(Context& ctx, const Value& object);
 
 // A Map's entries as key, value, key, value, ...; a Set's values. A WeakMap's and WeakSet's are not
 // there to list, by design, and neither are what a WeakRef holds.
