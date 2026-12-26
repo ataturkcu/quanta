@@ -743,6 +743,7 @@ struct Config {
     bool poly_first_inline = true;     // QUANTA_OPT_POLY_FIRST=0: every shape of a polymorphic own read in line, one after the other
     bool dense_null_fault = true;      // QUANTA_OPT_DENSE_NULL_FAULT=0: CheckDense tests the butterfly for null instead of letting the flags' read fault
     bool eq_tag_lean = true;           // QUANTA_OPT_EQ_LEAN=0: a same-bits comparison materializes a constant undefined and sets its answer through RAX
+    bool this_bindings = true;         // QUANTA_OPT_THIS_BINDINGS=0: value numbering forgets the frame's `this` at any store, as for memory
     bool box_cold = true;              // QUANTA_OPT_BOX_COLD: BoxF64's NaN/infinity case out of line, one compare with memory
     uint32_t inline_depth = 7;         // QUANTA_OPT_DEPTH (6: Richards' handlers call the scheduler's small methods two levels below the call that picks the handler; 7: one more, which takes in the last of those (Richards -3.9%) and Box2D's vector helpers under its solver's calls (Box2D -7.7%))
     // Below the first level of inlining only small callees go in: large bodies nested inside large bodies cost more in code and in guards that fail than the calls they save.
@@ -843,6 +844,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DEEPLEAF")) c.deep_leaf_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_DEPTH")) c.inline_depth = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_BOX_COLD")) c.box_cold = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_THIS_BINDINGS")) c.this_bindings = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_EQ_LEAN")) c.eq_tag_lean = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_DENSE_NULL_FAULT")) c.dense_null_fault = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_POLY_FIRST")) c.poly_first_inline = std::atoi(e) != 0;
@@ -8321,8 +8323,12 @@ inline void Builder::cse() {
         // (A view's type, its buffer and that buffer's storage change only by what detaches or resizes a buffer, and that runs script.)
         case K::CheckTyped: case K::TypedData: case K::TypedLen:
             return 4;
+        // The frame's `this` is set by a super call or by the interpreter's own steps, never by a store to an object, an array or a view: what breaks the
+        // bindings (a step, a call, what runs script) is what moves it.
+        case K::LoadThis:
+            return config().this_bindings ? 3 : 2;
         case K::LoadReg: case K::LoadAcc: case K::LoadSlot: case K::LoadElem: case K::ArrayLen:
-        case K::LoadThis: case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::LoadTyped: case K::LoadProtoPoly: case K::LoadBfly:
+        case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::LoadTyped: case K::LoadProtoPoly: case K::LoadBfly:
             return 2;
         default: return 0;
         }
@@ -14390,8 +14396,16 @@ inline void Emitter::emit_node(int32_t id) {
         a_.cmp8_mem_imm(mem(o, static_cast<int32_t>(JitTypedLayout::length_tracking())), 0);
         a_.jcc(CC_NE, dl);
         a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitTypedLayout::buffer())));
-        a_.test(RDX, RDX);
-        a_.jcc(CC_E, dl);
+#if defined(__linux__) && defined(__x86_64__)
+        if (config().dense_null_fault && JitTypedLayout::buf_fast_data() < 4096) {
+            // (A view with no buffer leaves through the fault of the read below: an address in the null page, jit::fault_handler.)
+            fault_sites_.push_back({static_cast<uint32_t>(a_.size()), &dl});
+        } else
+#endif
+        {
+            a_.test(RDX, RDX);
+            a_.jcc(CC_E, dl);
+        }
         // (The buffer's own summary of the three: not resizable, not detached, with its bytes.)
         a_.cmp_mem_imm(mem(RDX, static_cast<int32_t>(JitTypedLayout::buf_fast_data())), 0);
         a_.jcc(CC_E, dl);
