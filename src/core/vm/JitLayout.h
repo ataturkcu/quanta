@@ -227,6 +227,7 @@ struct JitCode {
             // The bytes of the finished object the first `new` made (its header, the inline butterfly's core, its slots): the next ones copy them (the butterfly pointer is the cell's own).
             uint32_t tmpl_bytes = 0;
             uint64_t proto_bits = 0;      // the constructor's `prototype` value the copy is valid for
+            uint64_t proto_raw = ~0ull;   // the same as the object's address when it is an object (what the constructor's slot holds), else none (~0: never matched)
             bool plain = false;           // a constructor of no plan: the object is the bare one `new` makes (copied while the constructor's slot hint is `hint`)
             uint32_t hint = 0;
             uint32_t guess_bytes = 0;     // the template's size the unit was built expecting (from the constructor's slot hint then): what an inline `new` allocates

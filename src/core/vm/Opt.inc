@@ -753,6 +753,8 @@ struct Config {
     bool mega_keep = true;             // QUANTA_OPT_MEGA_KEEP=0: making a thunk empties that table too (letting one go always does)
     bool new_thunk_by_fn = true;       // QUANTA_OPT_NEW_THUNK_BY_FN=0: a construction's native thunk is made for the constructor's code, as a call's is
     uint32_t new_thunks_per_code = 24; // QUANTA_OPT_NEW_THUNKS: the most construction thunks one code is given (one per constructor that shares it)
+    bool new_proto_raw = true;         // QUANTA_OPT_NEW_PROTO_RAW=0: an inline `new` tags the constructor's prototype and compares it with the template's value
+    bool alloc_null_fault = true;      // QUANTA_OPT_ALLOC_NULL_FAULT=0: an inline allocation tests the thread's heap for null instead of letting the read fault
     bool elem_bfly = true;             // QUANTA_OPT_ELEM_BFLY=0: value numbering forgets array lengths and elements at any store, as for memory
     bool box_cold = true;              // QUANTA_OPT_BOX_COLD: BoxF64's NaN/infinity case out of line, one compare with memory
     uint32_t inline_depth = 7;         // QUANTA_OPT_DEPTH (6: Richards' handlers call the scheduler's small methods two levels below the call that picks the handler; 7: one more, which takes in the last of those (Richards -3.9%) and Box2D's vector helpers under its solver's calls (Box2D -7.7%))
@@ -856,6 +858,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DEPTH")) c.inline_depth = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_BOX_COLD")) c.box_cold = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ELEM_BFLY")) c.elem_bfly = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_NEW_PROTO_RAW")) c.new_proto_raw = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_ALLOC_NULL_FAULT")) c.alloc_null_fault = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_NEW_THUNK_BY_FN")) c.new_thunk_by_fn = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_NEW_THUNKS")) c.new_thunks_per_code = static_cast<uint32_t>(std::max(1, std::min(200, std::atoi(e))));
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_PINNED")) c.mega_pinned = std::atoi(e) != 0;
@@ -10389,6 +10393,7 @@ inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_r
                 std::memcpy(wd->tmpl, static_cast<const void*>(self), n);
                 wd->tmpl_bytes = static_cast<uint32_t>(n);
                 wd->proto_bits = std::bit_cast<uint64_t>(pv);
+                wd->proto_raw = (wd->proto_bits >> 48) == kTopObject ? (wd->proto_bits & 0x0000FFFFFFFFFFFFull) : ~0ull;
                 wd->hint = fn->get_construct_slot_hint();
             }
         }
@@ -10409,6 +10414,7 @@ inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_r
             std::memcpy(wd->tmpl, static_cast<const void*>(self), n);
             wd->tmpl_bytes = static_cast<uint32_t>(n);
             wd->proto_bits = std::bit_cast<uint64_t>(pv);
+                wd->proto_raw = (wd->proto_bits >> 48) == kTopObject ? (wd->proto_bits & 0x0000FFFFFFFFFFFFull) : ~0ull;
         }
     }
     const Value r(self);
@@ -11104,15 +11110,39 @@ private:
     void stress_guard(int32_t state);
     // A cell of the lane `ja` names, taken from its allocation buffer (Heap::Lab): the buffer's top moved past it, when that stays within its limit. The block and the
     // budget learn of it when the buffer is closed. Anything else (the buffer used up, or none open) goes to `slow`. RAX: the cell. Uses RCX and RDX.
+#if defined(__linux__) && defined(__x86_64__)
+    // How many bytes from address 0 the system never maps (vm.mmap_min_addr, 4096 when it cannot be read): a read there through a null base faults.
+    static size_t null_guard_bytes() {
+        static const size_t n = [] {
+            size_t v = 4096;
+            if (FILE* fp = std::fopen("/proc/sys/vm/mmap_min_addr", "r")) {
+                unsigned long x = 0;
+                if (std::fscanf(fp, "%lu", &x) == 1 && x >= 4096) v = static_cast<size_t>(x);
+                std::fclose(fp);
+            }
+            return v;
+        }();
+        return n;
+    }
+#endif
     void emit_alloc_cell(size_t size, const Heap::JitAlloc& ja, Label& slow, size_t acct = 0) {
         (void)size;
         (void)acct;
         auto D = [](size_t v) { return static_cast<int32_t>(v); };
         a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(ja.active));
         a_.mov_load(RDX, mem(RDX, 0));
-        a_.test(RDX, RDX);
-        a_.jcc(CC_E, slow);
-        a_.mov_load(RAX, mem(RDX, D(ja.lab_offset + Heap::jit_lab_top_offset())));
+        const size_t top_at = ja.lab_offset + Heap::jit_lab_top_offset();
+#if defined(__linux__) && defined(__x86_64__)
+        if (config().alloc_null_fault && top_at + 8 <= null_guard_bytes() && !in_cold_flush_) {
+            // (No heap: the read of its buffer's top faults below the lowest address the system maps, jit::fault_handler, and goes to `slow`.)
+            fault_sites_.push_back({static_cast<uint32_t>(a_.size()), &slow});
+        } else
+#endif
+        {
+            a_.test(RDX, RDX);
+            a_.jcc(CC_E, slow);
+        }
+        a_.mov_load(RAX, mem(RDX, D(top_at)));
         a_.lea(RCX, mem(RAX, D(ja.cell_size)));
         a_.cmp_load(RCX, mem(RDX, D(ja.lab_offset + Heap::jit_lab_limit_offset())));
         a_.jcc(CC_A, slow);
@@ -11228,13 +11258,20 @@ private:
             a_.and_(R11, RCX);
         }
         a_.mov_load(RAX, mem(R11, D(JitObjectLayout::function_prototype())));
-        a_.test(RAX, RAX);
-        a_.jcc(CC_E, slow);
-        a_.mov_imm64(RCX, static_cast<uint64_t>(kTopObject) << 48);
-        a_.or_(RAX, RCX);
-        a_.mov_imm64(RDX, desc);
-        a_.cmp_load(RAX, mem(RDX, D(offsetof(ND, proto_bits))));
-        a_.jcc(CC_NE, slow);
+        if (config().new_proto_raw) {
+            // (the prototype's address against the one the template was made for: no prototype, or one that is no object, never matches)
+            a_.mov_imm64(RDX, desc);
+            a_.cmp_load(RAX, mem(RDX, D(offsetof(ND, proto_raw))));
+            a_.jcc(CC_NE, slow);
+        } else {
+            a_.test(RAX, RAX);
+            a_.jcc(CC_E, slow);
+            a_.mov_imm64(RCX, static_cast<uint64_t>(kTopObject) << 48);
+            a_.or_(RAX, RCX);
+            a_.mov_imm64(RDX, desc);
+            a_.cmp_load(RAX, mem(RDX, D(offsetof(ND, proto_bits))));
+            a_.jcc(CC_NE, slow);
+        }
         a_.cmp32_mem_imm(mem(RDX, D(offsetof(ND, tmpl_bytes))), D(size));
         a_.jcc(CC_NE, slow);
         if (d->plain) {
