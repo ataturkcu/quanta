@@ -153,6 +153,9 @@ void BlockAllocator::grow() {
 #endif
     if (!chunk) std::abort();  // OOM on chunk map: no sane recovery path
     chunks_.push_back(chunk);
+    used_.push_back({});
+    by_address_.insert(std::upper_bound(by_address_.begin(), by_address_.end(), std::make_pair(reinterpret_cast<uintptr_t>(chunk), size_t(0))),
+                       std::make_pair(reinterpret_cast<uintptr_t>(chunk), chunks_.size() - 1));
     registry().add(chunk);
     char* base = static_cast<char*>(chunk);
     // LIFO order so the first allocation after grow() reuses the coldest end.
@@ -165,11 +168,25 @@ void* BlockAllocator::allocate_block_region() {
     if (free_regions_.empty()) grow();
     void* region = free_regions_.back();
     free_regions_.pop_back();
+    set_used(region, true);
     return region;
 }
 
 void BlockAllocator::release_block_region(void* region) {
+    set_used(region, false);
     free_regions_.push_back(region);
+}
+
+void BlockAllocator::set_used(void* region, bool used) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(region);
+    auto it = std::upper_bound(by_address_.begin(), by_address_.end(), std::make_pair(a, SIZE_MAX));
+    if (it == by_address_.begin()) return;
+    --it;
+    if (a >= it->first + kChunkSize) return;
+    const size_t r = (a - it->first) / HeapBlock::kBlockSize;
+    uint64_t& w = used_[it->second][r / 64];
+    if (used) w |= uint64_t(1) << (r % 64);
+    else w &= ~(uint64_t(1) << (r % 64));
 }
 
 void BlockAllocator::decommit_idle_chunks() const {

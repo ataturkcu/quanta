@@ -90,6 +90,29 @@ public:
     // cells handed out of the run, which is why a block with a buffer open says so (lab_open) and every reader of that state closes it first.
     bool carve_run(uint32_t max, uint32_t& s, uint32_t& e);
     void commit_run(uint32_t s, uint32_t e);
+    // A buffer's run [s, e) made allocated and the next run of free slots below the bump cursor after it found in the same bitmap word (at most to the
+    // word's end): the step a lane takes in a block whose free slots are scattered, without carve_run's search from the block's first free word. False, with
+    // nothing changed, when that word has no free slot after the run, or the next one is at or past the bump cursor (the slow path finds the rest).
+    bool commit_and_next(uint32_t s, uint32_t e, uint32_t max, uint32_t& ns, uint32_t& ne) {
+        const uint32_t w = (e - 1) / 64;
+        if (e - s > 64 || s / 64 != w || h_.no_reuse || e > h_.bump_cursor) return false;
+        const uint64_t run = (e - s == 64 ? ~0ULL : ((1ULL << (e - s)) - 1)) << (s % 64);
+        const uint64_t alloc = h_.bm[w].alloc | run;
+        const uint32_t from = e % 64;
+        if (!from) return false;
+        const uint64_t free_after = ~alloc & (~0ULL << from);
+        if (!free_after) return false;
+        const uint32_t n0 = w * 64 + static_cast<uint32_t>(__builtin_ctzll(free_after));
+        if (n0 >= h_.bump_cursor) return false;
+        const uint64_t taken_after = alloc >> (n0 % 64);
+        uint32_t n1 = taken_after ? n0 + static_cast<uint32_t>(__builtin_ctzll(taken_after)) : (w + 1) * 64;
+        if (n1 > h_.bump_cursor) n1 = h_.bump_cursor;
+        if (n1 > n0 + max) n1 = n0 + max;
+        h_.bm[w].alloc = alloc;
+        h_.free_count -= e - s;
+        ns = n0; ne = n1;
+        return true;
+    }
     char* cell_at(uint32_t idx) { return payload_start() + static_cast<size_t>(idx) * h_.cell_size; }
     uint32_t index_at(const char* p) const { return static_cast<uint32_t>(slot_index(p)); }
     bool lab_open() const { return h_.lab_open; }
@@ -129,6 +152,7 @@ public:
         if (!(h_.bm[word].alloc & bit)) return false;
         if (h_.bm[word].mark & bit) return false;
         h_.bm[word].mark |= bit;
+        h_.any_marked = true;
         return true;
     }
 
@@ -143,6 +167,7 @@ public:
         const uint64_t bit = static_cast<uint64_t>(1) << (idx % 64);
         if (!(h_.bm[word].alloc & bit)) return false;
         if (__atomic_load_n(&h_.bm[word].mark, __ATOMIC_RELAXED) & bit) return false;
+        if (!__atomic_load_n(&h_.any_marked, __ATOMIC_RELAXED)) __atomic_store_n(&h_.any_marked, true, __ATOMIC_RELAXED);
         return !(__atomic_fetch_or(&h_.bm[word].mark, bit, __ATOMIC_RELAXED) & bit);
     }
     void clear_remembered_atomic(const void* p) {
@@ -155,6 +180,7 @@ public:
         __atomic_fetch_and(&h_.remembered_bitmap[idx / 64], ~bit, __ATOMIC_RELAXED);
     }
 
+    bool any_marked() const { return h_.any_marked; }
     bool test_mark(const void* p) const {
         const size_t idx = slot_index(p);
         if (idx == SIZE_MAX) return false;
@@ -249,6 +275,10 @@ private:
         bool       pure_origin;
         bool       impure;
         bool       lab_open;
+        // Whether any cell of the block may be marked: set with every mark, cleared with all of them (clear_marks). A block whose cells nothing has
+        // marked since holds no cell a barrier has to record a store into, which the optimizing tier's barrier filter asks first (one byte, not the
+        // cell's slot and mark bit).
+        bool       any_marked;
         uint64_t   remembered_bitmap[kBitmapWords];
         // The cells of a pure block that came to own something to destroy (mark_impure): their destructors are the sweep's work, nobody else's.
         uint64_t   impure_bitmap[kBitmapWords];
@@ -270,6 +300,7 @@ public:
     static constexpr size_t jit_bump_cursor_offset() { return offsetof(Header, bump_cursor); }
     static constexpr size_t jit_free_count_offset() { return offsetof(Header, free_count); }
     static constexpr size_t jit_no_reuse_offset() { return offsetof(Header, no_reuse); }
+    static constexpr size_t jit_any_marked_offset() { return offsetof(Header, any_marked); }
 
 private:
     char*  payload_start()            { return reinterpret_cast<char*>(this) + kHeaderSize; }

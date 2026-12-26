@@ -103,6 +103,12 @@ private:
     // uses the function's own `arguments`) has to come from what was recorded of it.
     bool last_body_names_arguments_ = false;
     bool skip_recorded_body();
+    // The function expression being read stands right after `(` or `!` (most likely called at once): its body is read,
+    // not stepped over on its tokens (asked and cleared by the next skip_recorded_body).
+    bool eager_next_body_ = false;
+    // A record for the body at the current `{` made from its tokens alone (BodyScopeInfo::approximate), without moving
+    // the parse: false when the tokens do not settle it, and the body is then read as any other.
+    bool preparse_body(BodyScopeInfo& info);
     size_t last_body_tok_last_ = 0;
 
     // Subtree facts gathered on the way up (see SubtreeFlags). A bit is set

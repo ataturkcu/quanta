@@ -8,7 +8,9 @@
 #define QUANTA_GC_BLOCKALLOCATOR_H
 
 #include "quanta/core/gc/HeapBlock.h"
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace Quanta {
@@ -46,11 +48,21 @@ public:
     // True when p lies inside any live chunk of any allocator (process-wide).
     static bool owns_address(const void* p);
 
+    // Which regions of chunk i are handed out (bit r: the region at chunk_base(i) + r * kBlockSize), so a sweep can visit every block in address order, and
+    // several threads each a range of chunks, without walking the block lists.
+    static constexpr size_t kUsedWords = kBlocksPerChunk / 64;
+    char* chunk_base(size_t i) const { return static_cast<char*>(chunks_[i]); }
+    const std::array<uint64_t, kUsedWords>& used_bits(size_t i) const { return used_[i]; }
+
 private:
     void grow();
 
+    void set_used(void* region, bool used);
+
     std::vector<void*> chunks_;
     std::vector<void*> free_regions_;
+    std::vector<std::array<uint64_t, kUsedWords>> used_;   // (by chunk index, as chunks_)
+    std::vector<std::pair<uintptr_t, size_t>> by_address_;   // chunk bases in order, with their index
 };
 
 }

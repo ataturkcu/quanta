@@ -1616,7 +1616,11 @@ namespace {
 // watched one, so another realm's objects simply take the slow path.
 constinit thread_local bool g_array_iterator_intact = true;
 constinit thread_local bool g_has_instance_intact = true;
-std::atomic<bool> g_has_instance_broken_anywhere{false};
+// (Beside it, in the same aligned pair: whether any Proxy was ever made, by any thread. The optimizing tier's inline `instanceof` reads both as one
+// 16-bit word: with neither set, it walks a chain without asking at each object whether it is a proxy, whose [[GetPrototypeOf]] is a trap.)
+struct alignas(2) InstanceofWords { std::atomic<bool> has_instance_broken{false}; std::atomic<bool> proxy_made{false}; };
+InstanceofWords g_instanceof_words;
+std::atomic<bool>& g_has_instance_broken_anywhere = g_instanceof_words.has_instance_broken;
 constinit thread_local uint32_t g_protector_init_depth = 0;   // (inside a realm's setup, which defines Function.prototype[Symbol.hasInstance] itself)
 // Nothing named "return" was written to a realm's return_watch objects since they were found without one.
 constinit thread_local bool g_iter_return_intact = true;
@@ -1669,6 +1673,11 @@ void note_watched_write(const Object* target, const std::string& key) {
         if (realm->regexp_proto_intact && realm->watched_regexp_ctor && target == realm->watched_regexp_ctor && key == Symbol::SPECIES) realm->regexp_proto_intact = false;
         // Promise.prototype.constructor (species_constructor's first read) or
         // Promise[Symbol.species] (its second, an accessor call) redefined.
+        if (realm->array_species_intact &&
+            ((target == realm->array_proto && key == "constructor") ||
+             (target == realm->watched_array_ctor && key == Symbol::SPECIES))) {
+            realm->array_species_intact = false;
+        }
         if (realm->promise_species_intact &&
             ((target == realm->watched_promise_proto && key == "constructor") ||
              (target == realm->watched_promise_ctor && key == Symbol::SPECIES))) {
@@ -1812,8 +1821,10 @@ void Object::watch_array_iterator_prototype(Object* proto) {
 bool Object::has_instance_protector_intact() { return g_has_instance_intact; }
 const bool* Object::has_instance_broken_anywhere_addr() {
     static_assert(sizeof(std::atomic<bool>) == 1 && std::atomic<bool>::is_always_lock_free);
-    return reinterpret_cast<const bool*>(&g_has_instance_broken_anywhere);
+    static_assert(offsetof(InstanceofWords, proxy_made) == 1 && sizeof(InstanceofWords) == 2);
+    return reinterpret_cast<const bool*>(&g_instanceof_words.has_instance_broken);
 }
+void Object::note_proxy_made() { if (!g_instanceof_words.proxy_made.load(std::memory_order_relaxed)) g_instanceof_words.proxy_made.store(true, std::memory_order_relaxed); }
 
 bool Object::promise_species_protector_intact() { return current_realm().promise_species_intact; }
 Object* Object::watched_promise_prototype() { return current_realm().watched_promise_proto; }
@@ -1827,6 +1838,15 @@ void Object::watch_promise_species(Object* promise_ctor, Object* promise_proto) 
     watch_filter_add(promise_proto);
 }
 
+bool Object::array_species_protector_intact() { return current_realm().array_species_intact; }
+void Object::watch_array_species(Object* array_ctor) {
+    Realm& realm = current_realm();
+    realm.watched_array_ctor = array_ctor;
+    realm.array_species_intact = array_ctor != nullptr && realm.array_proto != nullptr;
+    watch_filter_add(array_ctor);
+    watch_filter_add(realm.array_proto);
+}
+
 void Object::rebuild_protector_filter() {
     for (uint64_t& word : g_watch_filter) word = 0;
     for (Engine* engine : Engine::all_engines()) {
@@ -1837,6 +1857,8 @@ void Object::rebuild_protector_filter() {
         watch_filter_add(realm->watched_regexp_proto);
         watch_filter_add(realm->watched_promise_proto);
         watch_filter_add(realm->watched_promise_ctor);
+        watch_filter_add(realm->watched_array_ctor);
+        watch_filter_add(realm->array_proto);
     }
 }
 
@@ -2401,6 +2423,11 @@ void Object::chain_memo_addresses(const void*& head, const void*& epoch, const v
     answer = &g_chain_memo_answer;
 }
 
+bool Object::has_sparse_elements() const {
+    auto* s = sparse_overflow();
+    return s && !s->empty();
+}
+
 bool Object::proto_chain_has_no_indices() const {
     Object* head = proto_;
     const uint64_t epoch = proto_epoch_;
@@ -2690,11 +2717,33 @@ bool Object::store_dense_element(uint32_t index, const Value& value) {
     return true;
 }
 
+bool Object::splice_dense(uint32_t start, uint32_t del, const Value* items, uint32_t ins) {
+    if (!has_only_dense_elements() || !has_plain_array_length()) return false;
+    const uint32_t n = elements_length();
+    if (start > n || del > n - start) return false;
+    const uint32_t m = n - del + ins;
+    const uint32_t tail = n - start - del;
+    if (m > n) ensure_elements_capacity(m);
+    if (__builtin_expect(used_as_prototype(), 0)) note_prototype_changed();   // (the indices it lends change)
+    Collector::write_barrier(this);
+    if (ins != del && tail)
+        std::memmove(element_ptr(start + ins + tail - 1), element_ptr(start + del + tail - 1), static_cast<size_t>(tail) * sizeof(Value));
+    for (uint32_t k = 0; k < ins; k++) *element_ptr(start + k) = items[k];
+    if (m < n) for (uint32_t i = m; i < n; i++) *element_ptr(i) = Value();   // (what falls off the end holds nothing the collector should keep)
+    ButterflyExtras& header = ensure_butterfly_extras();
+    header.elements_length = m;
+    header.array_length = m;
+    mark_dense_verified();
+    return true;
+}
+
 void Object::fill_new_array(const Value* values, uint32_t count) {
     // (Nothing is checked a second time: a new array has no index descriptors, no holes, no accessor on its length, and the room is there.)
     const bool was_dense = dense_verified();
+    // A young array (no major open, the cell not marked) needs no record of what goes into it: asked once, not per element.
+    const bool young = Collector::young_container(this);
     for (uint32_t i = 0; i < count; i++) {
-        if (!values[i].is_finite_double()) Collector::write_barrier_value(this, values[i]);
+        if (!young && !values[i].is_finite_double()) Collector::write_barrier_value(this, values[i]);
         *element_ptr(i) = values[i];
     }
     ButterflyExtras& header = *butterfly_extras();
@@ -4449,15 +4498,16 @@ bool Object::is_array_index(const std::string& key, uint32_t* index) const {
         return false;  // No leading zeros (except "0" itself)
     }
 
-    char* end;
-    unsigned long val = std::strtoul(key.c_str(), &end, 10);
-
-    if (end == key.c_str() + key.length() && val <= 0xFFFFFFFEUL) {
-        if (index) *index = static_cast<uint32_t>(val);
-        return true;
+    // (Digits only, at most ten of them, and below 2^32 - 1: read here rather than by strtoul, which a map keyed by numbers asked for on every lookup.)
+    if (key.length() > 10) return false;
+    uint64_t val = 0;
+    for (const char c : key) {
+        if (c < '0' || c > '9') return false;
+        val = val * 10 + static_cast<uint64_t>(c - '0');
     }
-
-    return false;
+    if (val > 0xFFFFFFFEULL) return false;
+    if (index) *index = static_cast<uint32_t>(val);
+    return true;
 }
 
 bool Object::sparse_growth_too_costly(uint32_t index, uint32_t old_size) {

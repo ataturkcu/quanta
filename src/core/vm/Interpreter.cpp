@@ -6,6 +6,7 @@
 
 #include "quanta/core/vm/ProfPhase.h"
 #include "quanta/core/runtime/ShapeCaches.h"
+#include "quanta/core/runtime/MapSet.h"
 #include "quanta/core/engine/HostHooks.h"
 #include "JitLayout.h"
 // The baseline JIT (Jit.inc, included further down) needs these at file scope.
@@ -19,6 +20,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
+#include <thread>
 #include <functional>
 #include <unordered_map>
 #include "JitPlatform.h"
@@ -88,7 +90,7 @@
 #endif
 #endif
 
-namespace Quanta::prof_phase { volatile int g_current = 0; }
+namespace Quanta::prof_phase { thread_local volatile int g_current = 0; }
 
 namespace Quanta {
 
@@ -372,6 +374,21 @@ inline bool add_strings_fast(const Value& l, const Value& r, Value& out) {
             out = Value(String::concat_number(r.as_string(), l.as_number(), true));
             return true;
         }
+        // Two strings compared (`ch < 'a'`, a sort's comparator): by their code units, which for two ASCII strings is the order of their bytes.
+        if (op != BinOp::ADD && op != BinOp::SUBTRACT && op != BinOp::MULTIPLY && l.is_string() && r.is_string()) {
+            const String* ls = l.as_string();
+            const String* rs = r.as_string();
+            if (ls->is_link() || rs->is_link() || !ls->is_ascii() || !rs->is_ascii()) return false;
+            const std::string& a = ls->str();
+            const std::string& b = rs->str();
+            const int c = a.compare(b);
+            switch (op) {
+            case BinOp::LESS_THAN: out = Value(c < 0); return true;
+            case BinOp::GREATER_THAN: out = Value(c > 0); return true;
+            case BinOp::LESS_EQUAL: out = Value(c <= 0); return true;
+            default: out = Value(c >= 0); return true;
+            }
+        }
         auto number = [](const Value& v, double& n) {
             if (v.is_number()) n = v.as_number();
             else if (v.is_boolean()) n = v.as_boolean() ? 1.0 : 0.0;
@@ -423,7 +440,110 @@ inline bool add_strings_fast(const Value& l, const Value& r, Value& out) {
 }
 
 // Routes through the shared apply_operator so VM and tree-walker semantics can't drift.
+// A plain object's ToPrimitive for the number and default hints, where the realm's own Object.prototype.valueOf and toString answer it with no
+// @@toPrimitive and no @@toStringTag on the way: "[object Object]", with no lookup by name and no call (Box2D compares objects with `<` in its broad
+// phase, and each such compare cost some twelve thousand instructions). Learned per (shape, prototype) by looking at the chain's own properties, which
+// runs nothing, and then only checked: the same shape (the object's own keys) and prototype, no sweep since (the pointers it keeps), the prototype epoch
+// (a key added to or removed from a prototype, a prototype changed or a method in a prototype's slot written over) and the descriptor epoch (an accessor
+// anywhere) as they were, and the two methods' values where they were found still the intrinsics. Anything else is the general path's.
+struct DefaultPrimMemo {
+    Shape* shape = nullptr;
+    Object* proto = nullptr;
+    uint64_t gen = ~0ull, pepoch = 0, depoch = 0;
+    bool ok = false;
+    const Value* vo_slot = nullptr;              // where valueOf was found: a shape slot or a descriptor
+    const PropertyDescriptor* vo_desc = nullptr;
+    const Value* ts_slot = nullptr;
+    const PropertyDescriptor* ts_desc = nullptr;
+    uint64_t vo_bits = 0, ts_bits = 0;
+};
+constexpr size_t kPrimMemo = 64;
+constinit thread_local DefaultPrimMemo g_prim_memo[kPrimMemo];
+const bool g_prim_memo_on = [] { const char* e = std::getenv("QUANTA_PRIM_MEMO"); return !(e && e[0] == '0'); }();
+constexpr uint8_t kIntrinsicObjectToString = 5, kIntrinsicObjectValueOf = 6;
+
+inline uint64_t prim_memo_read(const Value* slot, const PropertyDescriptor* desc) {
+    return std::bit_cast<uint64_t>(slot ? *slot : desc->get_value());
+}
+
+[[gnu::noinline]] bool prim_memo_learn(Object* o, DefaultPrimMemo& m) {
+    m.ok = false;
+    Symbol* tp = Symbol::get_well_known(Symbol::TO_PRIMITIVE);
+    Symbol* tag = Symbol::get_well_known(Symbol::TO_STRING_TAG);
+    if (!tp || !tag) return false;
+    const std::string tp_key = tp->to_property_key(), tag_key = tag->to_property_key();
+    static const std::string kValueOf = "valueOf", kToString = "toString";
+    bool have_vo = false, have_ts = false;
+    int depth = 0;
+    for (Object* p = o; p; p = p->get_prototype_raw()) {
+        if (++depth > 16 || p->get_type() != Object::ObjectType::Ordinary) return false;
+        auto own = [&](const std::string& key, const Value*& slot, const PropertyDescriptor*& desc) -> int {   // 0 absent, 1 data, -1 anything else
+            slot = nullptr;
+            desc = nullptr;
+            if (const PropertyDescriptor* pd = p->find_descriptor_override(key)) {
+                if (!pd->is_data_descriptor()) return -1;
+                desc = pd;
+                return 1;
+            }
+            if (const Value* v = p->find_slot_value(key)) { slot = v; return 1; }
+            return 0;
+        };
+        const Value* sv;
+        const PropertyDescriptor* sd;
+        if (own(tp_key, sv, sd) != 0 || own(tag_key, sv, sd) != 0) return false;
+        if (!have_vo) {
+            const int r = own(kValueOf, sv, sd);
+            if (r < 0) return false;
+            if (r) { have_vo = true; m.vo_slot = sv; m.vo_desc = sd; }
+        }
+        if (!have_ts) {
+            const int r = own(kToString, sv, sd);
+            if (r < 0) return false;
+            if (r) { have_ts = true; m.ts_slot = sv; m.ts_desc = sd; }
+        }
+    }
+    if (!have_vo || !have_ts) return false;
+    const Value vo = std::bit_cast<Value>(prim_memo_read(m.vo_slot, m.vo_desc)), ts = std::bit_cast<Value>(prim_memo_read(m.ts_slot, m.ts_desc));
+    if (!vo.is_function() || vo.as_function()->intrinsic() != kIntrinsicObjectValueOf) return false;
+    if (!ts.is_function() || ts.as_function()->intrinsic() != kIntrinsicObjectToString) return false;
+    m.vo_bits = std::bit_cast<uint64_t>(vo);
+    m.ts_bits = std::bit_cast<uint64_t>(ts);
+    m.ok = true;
+    return true;
+}
+
+inline bool default_primitive_quick(const Value& v, Value& out) {
+    if (!g_prim_memo_on || !v.is_object()) return false;
+    Object* o = v.as_object();
+    if (o->get_type() != Object::ObjectType::Ordinary || o->has_any_descriptor_override()) return false;
+    Shape* sh = o->get_shape();
+    if (!sh) return false;
+    Object* proto = o->get_prototype_raw();
+    DefaultPrimMemo& m = g_prim_memo[static_cast<size_t>(((reinterpret_cast<uintptr_t>(sh) >> 5) * 0x9E3779B97F4A7C15ull + (reinterpret_cast<uintptr_t>(proto) >> 5) * 0x165667B19E3779F9ull) >> 40) & (kPrimMemo - 1)];
+    const uint64_t gen = Collector::sweep_generation(), pe = Object::proto_epoch(), de = Object::descriptor_epoch();
+    if (m.shape != sh || m.proto != proto || m.gen != gen || m.pepoch != pe || m.depoch != de) {
+        m.shape = sh;
+        m.proto = proto;
+        m.gen = gen;
+        m.pepoch = pe;
+        m.depoch = de;
+        prim_memo_learn(o, m);
+    }
+    if (!m.ok || prim_memo_read(m.vo_slot, m.vo_desc) != m.vo_bits || prim_memo_read(m.ts_slot, m.ts_desc) != m.ts_bits) return false;
+    String* s = String::make_flat_ascii("[object Object]", 15);
+    if (!s) return false;
+    out = Value(s);
+    return true;
+}
+
 inline Value binary_slow(Context& ctx, BinOp op, const Value& l, const Value& r) {
+    // (An operation that takes the primitive of each object it is given: an object both sides of whose conversion the memo answers is its string.)
+    const bool converts = (op >= BinOp::ADD && op <= BinOp::EXPONENT) || (op >= BinOp::LESS_THAN && op <= BinOp::GREATER_EQUAL) ||
+                          (op >= BinOp::BITWISE_AND && op <= BinOp::UNSIGNED_RIGHT_SHIFT);
+    if (converts && (l.is_object() || r.is_object())) {
+        Value lp = l, rp = r;
+        if ((!l.is_object() || default_primitive_quick(l, lp)) && (!r.is_object() || default_primitive_quick(r, rp))) return binary_slow(ctx, op, lp, rp);
+    }
     if (op == BinOp::ADD) {
         Value sum;
         if (add_strings_fast(l, r, sum)) return sum;
@@ -471,11 +591,16 @@ bool key_is_canonical_index(const std::string& s, size_t& out_index) {
     if (s.empty()) return false;
     if (s == "0") { out_index = 0; return true; }
     if (s[0] < '1' || s[0] > '9') return false;
-    for (char c : s) if (c < '0' || c > '9') return false;
-    char* end;
-    unsigned long v = std::strtoul(s.c_str(), &end, 10);
-    if (*end != '\0') return false;
-    out_index = static_cast<size_t>(v);
+    // (Read here rather than by strtoul, as strtoul reads it: a value past the largest unsigned long is that largest one.)
+    unsigned long v = 0;
+    bool over = false;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        const unsigned long d = static_cast<unsigned long>(c - '0');
+        if (!over && v > (std::numeric_limits<unsigned long>::max() - d) / 10) over = true;
+        if (!over) v = v * 10 + d;
+    }
+    out_index = over ? static_cast<size_t>(std::numeric_limits<unsigned long>::max()) : static_cast<size_t>(v);
     return true;
 }
 
@@ -997,6 +1122,25 @@ inline bool mega_probe(const Object* obj, const std::string* name, Value& out) {
     return false;
 }
 
+// mega_probe for a receiver already known to be an object, the Own and ProtoSlot cases only, for the optimized read's front (helper_rt_getnamed): small
+// enough to be inlined there with nothing to save. (No entry is ever learned before mega_entry has registered the table's reset, so reading the table directly
+// finds only entries made under it.)
+[[gnu::always_inline]] inline bool mega_probe_quick(const Object* obj, const std::string* name, uint64_t& out) {
+    if (obj->get_type() != Object::ObjectType::Ordinary || obj->has_any_descriptor_override()) return false;
+    Shape* shape = obj->get_shape();
+    Object* const proto = obj->get_prototype_raw();
+    const MegaEntry& e = g_mega[mega_hash(shape, name, proto, kMegaEntries - 1)];
+    if (e.shape != shape || e.name != name || e.generation != Collector::sweep_generation() || !shape) return false;
+    const Object* holder;
+    if (e.kind == MegaEntry::Own) holder = obj;
+    else if (e.kind == MegaEntry::ProtoSlot && e.proto == proto && e.epoch == Object::proto_epoch()) holder = e.holder;
+    else return false;
+    const Value* slot = holder->get_shape_slot_unchecked(e.slot);
+    if (!slot) return false;
+    out = std::bit_cast<uint64_t>(*slot);
+    return true;
+}
+
 // What a read that has no site to learn into (a computed key, `visitor["visit" + name]`) resolves to on the
 // prototype chain, kept by (receiver shape, interned name, prototype). The shared cache above keeps shape
 // slots only; every method of a class lives in its prototype's descriptor map, so a read of one through a key
@@ -1013,21 +1157,38 @@ struct ChainEntry {
     uint64_t desc_epoch = 0;
     uint64_t generation = ~0ull;
     uint32_t slot = 0;
+    uint32_t name_hash = 0;     // (the low half of the name's string hash, String::hash(): the entry is found by it, and the name compared)
     enum Kind : uint8_t { None = 0, Slot = 1, Desc = 2, Absent = 3 } kind = None;
 };
 constexpr size_t kChainEntries = 4096;
+// (Found by the name's string hash, which a string cell keeps, rather than by its interned copy: a read through a computed key asked the intern
+// table, hashing the key again, before it could look -- QUANTA_CHAIN_BY_HASH=0 goes back to that.)
+inline bool chain_by_hash() { static const bool on = [] { const char* e = std::getenv("QUANTA_CHAIN_BY_HASH"); return !e || e[0] != '0'; }(); return on; }
+inline size_t chain_index(const Shape* shape, size_t h, const Object* proto) {
+    return mega_hash(shape, reinterpret_cast<const void*>(static_cast<uintptr_t>(h) << 4), proto, kChainEntries - 1);
+}
 constinit thread_local ChainEntry g_chain[kChainEntries];
 
-inline bool chain_probe(const Object* obj, const std::string& name, Value& out) {
+inline bool chain_probe(const Object* obj, const std::string& name, Value& out, size_t name_hash = 0) {
     if (obj->get_type() != Object::ObjectType::Ordinary) return false;
     Shape* shape = obj->get_shape();
     if (!shape || obj->has_any_descriptor_override() || !mega_name_ok(name)) return false;
-    const std::string* interned = Shape::intern_existing(name);
-    if (!interned) return false;
     Object* const proto = obj->get_prototype_raw();
-    const ChainEntry& e = g_chain[mega_hash(shape, interned, proto, kChainEntries - 1)];
-    if (e.kind == ChainEntry::None || e.shape != shape || e.name != interned || e.proto != proto ||
-        e.generation != Collector::sweep_generation() || e.epoch != Object::proto_epoch()) return false;
+    const ChainEntry* ep;
+    if (chain_by_hash()) {
+        const size_t h = name_hash ? name_hash : std::hash<std::string>{}(name);
+        const ChainEntry& e = g_chain[chain_index(shape, h, proto)];
+        if (e.kind == ChainEntry::None || e.shape != shape || e.name_hash != static_cast<uint32_t>(h) || e.proto != proto || !e.name || *e.name != name) return false;
+        ep = &e;
+    } else {
+        const std::string* interned = Shape::intern_existing(name);
+        if (!interned) return false;
+        const ChainEntry& e = g_chain[mega_hash(shape, interned, proto, kChainEntries - 1)];
+        if (e.kind == ChainEntry::None || e.shape != shape || e.name != interned || e.proto != proto) return false;
+        ep = &e;
+    }
+    const ChainEntry& e = *ep;
+    if (e.generation != Collector::sweep_generation() || e.epoch != Object::proto_epoch()) return false;
     switch (e.kind) {
         case ChainEntry::Slot: {
             const Value* slot = e.holder->get_shape_slot_unchecked(e.slot);
@@ -1052,9 +1213,11 @@ inline void chain_learn(const Object* obj, const std::string& name, ChainEntry::
     if (!shape || obj->has_any_descriptor_override()) return;
     const std::string* interned = Shape::intern(name);
     Object* const proto = obj->get_prototype_raw();
-    ChainEntry& e = g_chain[mega_hash(shape, interned, proto, kChainEntries - 1)];
+    const size_t h = std::hash<std::string>{}(name);
+    ChainEntry& e = g_chain[chain_by_hash() ? chain_index(shape, h, proto) : mega_hash(shape, interned, proto, kChainEntries - 1)];
     e.shape = shape;
     e.name = interned;
+    e.name_hash = static_cast<uint32_t>(h);
     e.proto = proto;
     e.holder = holder;
     e.value_bits = std::bit_cast<uint64_t>(value);
@@ -1195,7 +1358,11 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
     // A typed array's `length` is an accessor on the prototype chain; while that is still the original getter the length is
     // read straight off the array.
     if (obj->get_type() == Object::ObjectType::TypedArray && name.size() == 6 && name == "length" && typed_length_ok(obj)) {
-        if (fb_slot && rooted && !(fb && fb->ta_length)) fb_slot->ensure().ta_length = true;
+        if (fb_slot && rooted && !(fb && fb->ta_length && !fb->ta_mixed && fb->ta_word == obj->raw_shape_word())) {
+            FeedbackBody& b = fb_slot->ensure();
+            b.ta_length = true;
+            b.note_ta_view(obj->raw_shape_word(), static_cast<uint8_t>(static_cast<TypedArrayBase*>(obj)->get_array_type()));
+        }
         return Value(static_cast<double>(static_cast<TypedArrayBase*>(obj)->length()));
     }
 
@@ -2191,6 +2358,32 @@ inline bool dense_element_slot(const Value& receiver, uint32_t index, Object*& o
 // An ordinary object -- or an array that is not dense just now: it has holes, the digits of a BigInteger being filled from the top -- that keeps indexed properties as elements (a BigInteger's digits, a jQuery set, a list a library builds on `{}` or a function's prototype):
 // the element is there as the object holds it when no index has a descriptor of its own and no hole is recorded, which is all get_element looks at before it
 // reads the storage. The generic handler turns the index into a string and asks the property map, a hundred times the cost.
+// Whether nothing on obj's prototype chain can answer an index: every object on it ordinary, an array or a function (no string wrapper, typed array or
+// proxy, whose indices are their own), with no elements, no index descriptor and no element kept by number. Asked once for each chain head while the
+// prototype epoch stands (a prototype set, an element or property added to a prototype moves it).
+inline bool chain_plain_no_indices(const Object* obj) {
+    static constinit thread_local const Object* memo_head = nullptr;
+    static constinit thread_local uint64_t memo_epoch = ~0ull;
+    static constinit thread_local uint64_t memo_gen = ~0ull;
+    static constinit thread_local bool memo_answer = false;
+    const Object* head = obj->get_prototype_raw();
+    const uint64_t epoch = Object::proto_epoch(), gen = Collector::sweep_generation();
+    if (head == memo_head && epoch == memo_epoch && gen == memo_gen) return memo_answer;
+    bool answer = true;
+    int depth = 0;
+    for (const Object* p = head; p; p = p->get_prototype_raw()) {
+        const auto t = p->get_type();
+        if ((t != Object::ObjectType::Ordinary && t != Object::ObjectType::Array && t != Object::ObjectType::Function) || ++depth > 32 || p->element_count() != 0 ||
+            p->has_index_descriptor()) { answer = false; break; }
+        if (p->has_sparse_elements()) { answer = false; break; }
+    }
+    memo_head = head;
+    memo_epoch = epoch;
+    memo_gen = gen;
+    memo_answer = answer;
+    return answer;
+}
+
 inline bool plain_element_slot(const Value& receiver, uint32_t index, Object*& out) {
     if (!receiver.is_object()) return false;
     Object* obj = receiver.as_object();
@@ -2264,6 +2457,7 @@ inline bool typed_element_slot(const Value& receiver, uint32_t index, TypedArray
 // of the same shape. Entries validate both. Falls through to the ordinary,
 // unmodified get_named() slow path (fb=nullptr) on any miss -- own-property
 // only, no inherited-property (proto) cache here.
+const bool g_keyed_mega = [] { const char* e = std::getenv("QUANTA_KEYED_MEGA"); return !(e && e[0] == '0'); }();
 Value get_keyed(Context& ctx, const Value& receiver, const std::string& key, KeyedFeedback* fb, Function* owner = nullptr, bool rooted = false) {
     Object* obj = as_object_like(receiver);
     if (obj && fb && !fb->mega && shape_fast_path_ok(obj->get_type()) &&
@@ -2274,10 +2468,20 @@ Value get_keyed(Context& ctx, const Value& receiver, const std::string& key, Key
             if (slot) return *slot;
         }
     }
+    // A site past its own entries (a symbol table read with many keys): the cache every named read shares, under the interned name (a key no shape has
+    // ever held is not interned, and goes the general way). It learns from what the general way finds.
+    const std::string* shared_key = nullptr;
+    if (obj && fb && fb->mega && g_keyed_mega && obj->get_type() == Object::ObjectType::Ordinary && mega_name_ok(key) && !obj->has_any_descriptor_override()) {
+        if ((shared_key = Shape::intern_existing(key))) {
+            Value v;
+            if (mega_probe(obj, shared_key, v)) return v;
+        }
+    }
     // What the entries cannot answer (an inherited property, a primitive's), from a GetNamed cache this site keeps for the key: get_named reads it the way
     // a site with that name would, its prototype and descriptor entries included. Not for an index-like key, which no GetNamed site is ever asked.
     FeedbackSlot* named = (fb && rooted && owner && !key.empty() && !(key[0] >= '0' && key[0] <= '9')) ? fb->named_read_slot(key) : nullptr;
     Value result = get_named(ctx, receiver, key, named, named ? owner : nullptr, named != nullptr);
+    if (shared_key && !ctx.has_exception()) mega_learn(obj, shared_key);
     if (!ctx.has_exception() && obj && fb && !fb->mega &&
         shape_fast_path_ok(obj->get_type()) && !obj->has_descriptor_override(key)) {
         Shape* s = obj->get_shape();
@@ -2950,6 +3154,11 @@ const bool g_inline_calls_enabled = [] {
     return !(e && e[0] == '0');
 }();
 inline bool inline_calls_enabled() { return g_inline_calls_enabled; }
+// A polymorphic named read's site keeps the entry that served last at the front (QUANTA_IC_MRU=0: in the order the site learned them).
+const bool g_ic_mru = [] {
+    const char* e = std::getenv("QUANTA_IC_MRU");
+    return !(e && e[0] == '0');
+}();
 
 // Words one frame reserves: `this` and a pad word (so the registers start 16-aligned), then the
 // registers rounded up to the four init_register_bank writes at a time.
@@ -3179,6 +3388,8 @@ inline bool super_frame_ok(const FunctionExecutable& exe, const BytecodeChunk& c
     chunk.inline_state = v;
     return v;
 }
+
+static const bool g_env_partial_seed = !std::getenv("QUANTA_ENV_PARTIAL_SEED") || std::getenv("QUANTA_ENV_PARTIAL_SEED")[0] != '0';
 
 // The caches an instance of a shared chunk keeps for itself -- see run_with_regs. Out of line:
 // only a chunk that reads a global/closure name or a private name needs them.
@@ -9325,7 +9536,13 @@ QUANTA_HANDLER Value h_GetNamedRest(HANDLER_PARAMS) {
     if (LIKELY(receiver.is_object())) {
         Object* obj = receiver.as_object();
         if (obj->get_type() == Object::ObjectType::TypedArray) {
-            if (f.chunk->feedback[read_u16(code, pc + 4)].read().ta_length && typed_length_ok(obj)) {
+            const FeedbackBody& tfb = f.chunk->feedback[read_u16(code, pc + 4)].read();
+            if (tfb.ta_length && typed_length_ok(obj)) {
+                // (Another view than the one the site noted: the optimizing tier is told, so that it does not build on the first alone.)
+                if (UNLIKELY(tfb.ta_word != obj->raw_shape_word() && !tfb.ta_mixed)) {
+                    FeedbackBody& b = f.chunk->feedback[read_u16(code, pc + 4)].ensure();
+                    b.note_ta_view(obj->raw_shape_word(), static_cast<uint8_t>(static_cast<TypedArrayBase*>(obj)->get_array_type()));
+                }
                 acc = Value(static_cast<double>(static_cast<TypedArrayBase*>(obj)->length()));
                 FUSED_TAIL(6);
             }
@@ -9389,6 +9606,12 @@ QUANTA_HANDLER Value h_GetNamedRest(HANDLER_PARAMS) {
                 if (const Value* slot = obj->get_shape_slot_unchecked(cand.slot_index)) {
                     if (!cand.is_accessor) {
                         acc = *slot;
+                        // (The entry that served comes first from now on: the fast handler tries that one alone, and the optimizing tier tries its shapes in
+                        // the site's order, so the one the program is meeting now is the first compare of both.)
+                        if (k && g_ic_mru) {
+                            FeedbackBody& wb = f.chunk->feedback[read_u16(code, pc + 4)].ensure();
+                            std::swap(wb.entries[0], wb.entries[k]);
+                        }
                         FUSED_TAIL(6);
                     }
                     // An own accessor pair holds its getter in the slot; a
@@ -9468,10 +9691,18 @@ QUANTA_HANDLER Value h_GetNamedRest(HANDLER_PARAMS) {
                         if (pe.from_descriptor) {
                             if (pe.desc_epoch == Object::descriptor_epoch()) {
                                 acc = pe.cached_value;
+                                if (k && g_ic_mru) {
+                                    FeedbackBody& wb = f.chunk->feedback[read_u16(code, pc + 4)].ensure();
+                                    std::swap(wb.proto_entries[0], wb.proto_entries[k]);
+                                }
                                 FUSED_TAIL(6);
                             }
                         } else if (const Value* hs = pe.holder->get_shape_slot_unchecked(pe.slot_index)) {
                             acc = *hs;
+                            if (k && g_ic_mru) {
+                                FeedbackBody& wb = f.chunk->feedback[read_u16(code, pc + 4)].ensure();
+                                std::swap(wb.proto_entries[0], wb.proto_entries[k]);
+                            }
                             FUSED_TAIL(6);
                         }
                         break;
@@ -9822,6 +10053,10 @@ QUANTA_HANDLER Value h_SetNamedRest(HANDLER_PARAMS) {
                     write_barrier_for(obj, acc);
                     obj->note_slot_store(slot, acc);
                     *slot = acc;
+                    if (g_ic_mru) {      // (as for a read: the entry that served first from now on)
+                        FeedbackBody& wb = f.chunk->feedback[read_u16(code, pc + 4)].ensure();
+                        std::swap(wb.entries[0], wb.entries[k]);
+                    }
                     pc += 6;
                     DISPATCH();
                 }
@@ -12108,6 +12343,31 @@ template <bool Fast>
                     if (se.flags & 2) slot.const_binding = true;
                 }
                 env->seed_binding(at++, se.key, slot);
+            }
+            env->stamp_layout(chunk.env->layout_id);
+        } else if (chunk.env->env_seed_ok && chunk.env->env_seed_plan.size() > Environment::SlotMap::kMaxReservedSlots && g_env_partial_seed &&
+                   env->fresh_room() == Environment::SlotMap::kMaxReservedSlots) {
+            // A scope of more names than a slot operand can name (an asm.js module's, of hundreds of functions and variables): the entries it has room for laid
+            // down by index as above, the rest bound by name with the same flags, which is where they would be anyway. The layout then holds for every entry an
+            // operand can name, and the optimizing tier can test it once instead of a key and flags at every read and write of the scope.
+            const auto& plan = chunk.env->env_seed_plan;
+            const size_t room = Environment::SlotMap::kMaxReservedSlots;
+            for (size_t at = 0; at < plan.size(); at++) {
+                const auto& se = plan[at];
+                Environment::BindingSlot slot{Value(), true, true, false};
+                if (se.param_index >= 0) {
+                    if (static_cast<size_t>(se.param_index) < args.size()) slot.value = args[se.param_index];
+                } else {
+                    slot.mutable_flag = (se.flags & 2) == 0;
+                    slot.initialized = (se.flags & 1) == 0;
+                    if (se.flags & 2) slot.const_binding = true;
+                }
+                if (at < room) { env->seed_binding(at, se.key, slot); continue; }
+                if (slot.initialized) env->create_binding_interned(se.key, slot.value, slot.mutable_flag);
+                else {
+                    env->create_uninitialized_binding_interned(se.key, slot.mutable_flag);
+                    if (slot.const_binding) env->mark_const_binding(*se.key);
+                }
             }
             env->stamp_layout(chunk.env->layout_id);
         } else if (chunk.env_params_tdz) {

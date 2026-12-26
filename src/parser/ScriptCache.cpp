@@ -28,7 +28,7 @@ namespace Quanta {
 namespace {
 
 // Changes whenever what a parse records about a body, or how a recorded body is used, changes.
-constexpr uint32_t kFormat = 1;
+constexpr uint32_t kFormat = 2;
 constexpr char kMagic[4] = {'Q', 'S', 'C', '1'};
 
 uint64_t fnv1a(const void* data, size_t size, uint64_t hash = 1469598103934665603ull) {
@@ -76,7 +76,7 @@ enum Flag : uint32_t {
     kFreeValid = 1u << 0, kFreeUnknown = 1u << 1, kFreeSawEval = 1u << 2, kFreeSawClass = 1u << 3,
     kMethodSuperValid = 1u << 4, kMethodReferencesSuper = 1u << 5, kEvalAnywhere = 1u << 6,
     kSuperAnywhere = 1u << 7, kEvalInNested = 1u << 8, kClassExpression = 1u << 9,
-    kCapturesOuter = 1u << 10, kBodyStrict = 1u << 11,
+    kCapturesOuter = 1u << 10, kBodyStrict = 1u << 11, kApproximate = 1u << 12,
 };
 
 uint32_t flags_of(const BodyScopeInfo& i) {
@@ -93,6 +93,7 @@ uint32_t flags_of(const BodyScopeInfo& i) {
     if (i.class_expression) f |= kClassExpression;
     if (i.captures_outer) f |= kCapturesOuter;
     if (i.body_strict) f |= kBodyStrict;
+    if (i.approximate) f |= kApproximate;
     return f;
 }
 
@@ -217,6 +218,7 @@ bool ScriptCache::deserialize(const uint8_t* bytes, size_t size, std::string_vie
         e.info.class_expression = f & kClassExpression;
         e.info.captures_outer = f & kCapturesOuter;
         e.info.body_strict = f & kBodyStrict;
+        e.info.approximate = f & kApproximate;
         if (!read_ids(e.info.captured) || !read_ids(e.info.all_names) || !read_ids(e.info.free_names)) return false;
         out.entries.push_back(std::move(e));
     }

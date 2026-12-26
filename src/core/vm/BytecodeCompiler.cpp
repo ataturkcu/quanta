@@ -2585,7 +2585,9 @@ void collect_free_names(const ASTNode* node,
             }
         }
         for (const auto& info : declared) {
-            if (!info.is_lexical) frame.insert(info.name);  // var/function: function-wide
+            // var/function: function-wide. Not a catch parameter: it binds only in its catch (the TRY_STATEMENT case
+            // gives it a frame of its own), and a read of the name after the catch is a read of the one outside.
+            if (!info.is_lexical && !info.is_catch_param) frame.insert(info.name);
         }
         scope_stack.push_back(std::move(frame));
         collect_free_names(body, scope_stack, in_arrow || nested_is_arrow, free_out, op);
@@ -2602,7 +2604,8 @@ void collect_free_names(const ASTNode* node,
         ScriptUnit* unit = fn->owning_unit();
         const BodyScopeInfo* info = unit ? unit->scope_info_at(fn->body_source_first()) : nullptr;
         if (!info || !info->free_valid) { op.unknown = true; return; }
-        for (uint32_t name_id : info->free_names) {
+        // (A record made from tokens keeps one set of names for all three questions: BodyScopeInfo::approximate.)
+        for (uint32_t name_id : (info->approximate ? info->all_names : info->free_names)) {
             const std::string& n = NamePool::text(name_id);
             if (n == "this" || n == "arguments" || n == "super" || n == "new.target") {
                 free_out.insert_id(name_id);
@@ -3344,7 +3347,7 @@ FreeNameSummary summarize_free_names(const ParamList& params,
         }
     }
     for (const auto& info : declared) {
-        if (!info.is_lexical) frame.insert(info.name);
+        if (!info.is_lexical && !info.is_catch_param) frame.insert(info.name);   // (see the nested-function case above)
     }
     scope_stack.push_back(std::move(frame));
     collect_free_names(body, scope_stack, is_arrow, free_names, op);
@@ -6101,9 +6104,10 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
         // as a range cannot be. The walk stays for a body the parse left no
         // record of: a synthesized one, or a top level that is not a function.
         // QUANTA_SCOPE_CHECK reports where the two disagree.
-        const bool use_parse = scope_info != nullptr;
+        // (A record made from tokens has not looked inside the body: the walk below does, as for a body with no record.)
+        const bool use_parse = scope_info != nullptr && !scope_info->approximate;
         if (use_parse) {
-            for (uint32_t name_id : scope_info->captured) env_resident.insert_id(name_id);
+            for (uint32_t name_id : (scope_info->approximate ? scope_info->all_names : scope_info->captured)) env_resident.insert_id(name_id);
             if (scope_info->eval_in_nested) op.saw_eval = true;
             if (scope_info->class_expression) op.saw_class = true;
         } else {
@@ -6152,12 +6156,12 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
                     }
                 }
                 for (const auto& n : walked) {
-                    if (!scope_info->captured.count(NamePool::intern(n))) {
+                    if (!(scope_info->approximate ? scope_info->all_names : scope_info->captured).count(NamePool::intern(n))) {
                         std::fprintf(stderr, "[scope] eksik isim '%s' satir=%u\n",
                                      n.c_str(), body->get_start().line);
                     }
                 }
-                for (uint32_t name_id : scope_info->captured) {
+                for (uint32_t name_id : (scope_info->approximate ? scope_info->all_names : scope_info->captured)) {
                     if (!walked.count(NamePool::text(name_id))) {
                         std::fprintf(stderr, "[scope] fazla isim '%s' satir=%u\n",
                                      NamePool::text(name_id).c_str(), body->get_start().line);

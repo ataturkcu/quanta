@@ -44,6 +44,9 @@ public:
         // instead of being freed here.
         void (*external_release)(void* data, void* user) = nullptr;
         void* external_user = nullptr;
+        // A small store comes from operator new (mimalloc), zeroed by hand, and goes back the same way.
+        bool from_new = false;
+        bool from_new_aligned = false;
         ~BackingStore();
     };
 
@@ -60,12 +63,22 @@ private:
     bool is_detached_;
     bool is_immutable_ = false;
     bool is_resizable_;
+    // The storage's bytes while the buffer is neither resizable nor detached and has them, null otherwise: what the optimizing tier checks a view's buffer
+    // by, in one load, and reads it through (kept by the constructors and detach, the only places the three can change).
+    uint8_t* fast_data_ = nullptr;
+    void note_fast_data() { fast_data_ = (!is_resizable_ && !is_detached_ && store_) ? store_->data : nullptr; }
 
     std::vector<TypedArrayBase*> attached_views_;
+
+    // Moves each time a buffer of this thread is detached: the optimizing tier's loops that call out keep a view's data from before the loop and check
+    // only this, a patched no-op, where they read through it (Opt.inc's CheckEpoch kind 6).
+    static constinit thread_local uint64_t detach_epoch_;
 
     static constexpr size_t DEFAULT_ALIGNMENT = 16;
 
 public:
+    static uint64_t detach_epoch() { return detach_epoch_; }
+    static const uint64_t* detach_epoch_addr() { return &detach_epoch_; }
     explicit ArrayBuffer(size_t byte_length);
     explicit ArrayBuffer(size_t byte_length, size_t max_byte_length);
     ArrayBuffer(const uint8_t* source, size_t byte_length);

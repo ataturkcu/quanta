@@ -131,6 +131,12 @@ struct JitRt {
     // The least tagged value as a signed integer (undefined, 0x7FF0...: a value at or above it is not a double; a negative double is below it), for the
     // optimizing tier's number check: one compare with memory.
     int64_t tag_floor = 0x7FF0000000000000ll;
+    // A double's bits doubled (the sign shifted out) are at or above this exactly when its exponent is all ones (a NaN or an infinity): the optimizing
+    // tier's boxing check, one unsigned compare with memory.
+    uint64_t box_floor = 0xFFE0000000000000ull;
+    // null's bits, for a same-bits comparison with it from memory (Emitter, K::EqTag).
+    static constexpr uint64_t kNullWord = 0x7FF1000000000000ull;
+    uint64_t null_word = kNullWord;
     uint32_t last_origin = 0;          // 1 + the index in the unit's guard_origins of the instruction the failed guard checks for (0: not known)
     uint32_t bail_exit = 0;            // set by an exit into a block the unit left out (T::Bail), read and cleared by opt_unit_exit
     uint64_t cmp_scratch = 0;          // optimizing tier: one word of a string compared inline (Emitter::str_bytes_eq), held while the other is read
@@ -188,6 +194,7 @@ struct JitCode {
         void* mem = nullptr;
         size_t mem_size = 0;
         size_t code_bytes = 0;
+        uint32_t built_deaths = 0;                           // the chunk's count of lessons (Avoid::deaths) when the unit's graph was built
         uint8_t* base = nullptr;
         uint64_t (QUANTA_JIT_ABI *entry)(void*, JitRt*, const void*) = nullptr;
         std::vector<std::pair<uint32_t, uint32_t>> entries;   // (bytecode pc, native offset)
@@ -220,6 +227,7 @@ struct JitCode {
             // The bytes of the finished object the first `new` made (its header, the inline butterfly's core, its slots): the next ones copy them (the butterfly pointer is the cell's own).
             uint32_t tmpl_bytes = 0;
             uint64_t proto_bits = 0;      // the constructor's `prototype` value the copy is valid for
+            uint64_t proto_raw = ~0ull;   // the same as the object's address when it is an object (what the constructor's slot holds), else none (~0: never matched)
             bool plain = false;           // a constructor of no plan: the object is the bare one `new` makes (copied while the constructor's slot hint is `hint`)
             uint32_t hint = 0;
             uint32_t guess_bytes = 0;     // the template's size the unit was built expecting (from the constructor's slot hint then): what an inline `new` allocates
@@ -232,6 +240,11 @@ struct JitCode {
             // s.indexOf(c) (special 8, one argument) of one single-byte string s, learned by helper_call_native: s's bits, the sweep generation it was seen
             // in (a sweep could free s and put another string in its cell), and for each byte below 128 one more than its first index in s, or 0.
             uint64_t idx_hay = 0; uint64_t idx_gen = 0; uint16_t idx_table[128] = {};
+            // s.charCodeAt(i) (special 1) of one long string with multi-byte text, learned by helper_call_native once the site has read it often: the
+            // cell's address and the sweep generation it was seen in, and its code units, in a copy the site owns, which the generated code reads.
+            uint64_t cc_cell = 0, cc_gen = 0, cc_len = 0; const char16_t* cc_units = nullptr;
+            uint64_t cc_cand = 0; uint64_t cc_cand_hits = 0;
+            std::u16string cc_buf;
         };
         std::vector<std::unique_ptr<NativeDesc>> natives;
         // A property access the unit makes through the interpreter's generic path (K::Rt): the name, the site's feedback,
@@ -242,6 +255,15 @@ struct JitCode {
             const std::string* flags = nullptr;      // (a regular expression literal: name is its pattern)
             // The property-adding store this site did last (helper_rt_setnamed): the shape it started from and ended in, the prototype and the epoch it was valid under.
             Shape* t_from = nullptr; Shape* t_to = nullptr; Object* t_proto = nullptr; uint64_t t_epoch = 0; uint8_t t_type = 0;
+            // A `.length` read that last met a typed array whose own length it could answer (helper_rt_getnamed fills it): the view's shape and prototype
+            // words and the two epochs that held, which the generated code compares before it reads the length itself.
+            uint64_t tl_word = 0, tl_proto = 0, tl_pe = 0, tl_de = 0;
+            // A named read built before its site had learned anything: the last ordinary object's shape word and own data slot the helper answered it from, which
+            // the generated code compares first (~0: nothing yet; no object has that word).
+            uint64_t ic_word = ~0ull; uint32_t ic_slot = 0;
+            // The last object with a descriptor map this read found no entry for its name in (helper_rt_getnamed's desc_miss), and the map's version
+            // and the sweep generation that answer held under.
+            const Object* dm_obj = nullptr; uint64_t dm_epoch = 0, dm_gen = ~0ull;
             // A keyed read's own data properties the generated code reads without a call (helper_rt_getkeyed fills it): a table of kKeyWays entries, made when
             // the site first learns one and placed by keyed_way_index, each an ordinary object's shape word, the key's bytes (1 to 16 of them, as their count and
             // two words that between them hold every byte: keyed_key_words) and the slot. Shape word 0: an empty entry. The bytes, not the string: a key made
@@ -379,6 +401,7 @@ struct JitTypedLayout {
     using TA = TypedArrayBase;
     static size_t buffer() { return offsetof(TA, buffer_); }                 // shared_ptr<ArrayBuffer>: the first word is the pointer
     static size_t byte_offset() { return offsetof(TA, byte_offset_); }
+    static size_t jit_data() { return offsetof(TA, jit_data_); }             // uint8_t*: where the elements start, once CheckTyped has passed
     static size_t length() { return offsetof(TA, length_); }
     static size_t array_type() { return offsetof(TA, array_type_); }         // a 32-bit enum
     static size_t length_tracking() { return offsetof(TA, is_length_tracking_); }
@@ -386,6 +409,7 @@ struct JitTypedLayout {
     static size_t buf_detached() { return offsetof(ArrayBuffer, is_detached_); }
     static size_t buf_resizable() { return offsetof(ArrayBuffer, is_resizable_); }
     static size_t store_data() { return offsetof(ArrayBuffer::BackingStore, data); }
+    static size_t buf_fast_data() { return offsetof(ArrayBuffer, fast_data_); }   // uint8_t*: the bytes, or null when the view has to be checked the long way
     static constexpr uint64_t kTypedArrayType = static_cast<uint64_t>(Object::ObjectType::TypedArray);
 };
 

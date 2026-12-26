@@ -602,6 +602,14 @@ struct FeedbackBody {
     bool str_length = false;
     // Likewise for the `length` of a typed array, while the original getter is what the chain resolves it to.
     bool ta_length = false;
+    // The view the interpreter met there (its shape word and element type), for the optimizing tier's inline length; ta_mixed once it met another.
+    bool ta_mixed = false;
+    uint8_t ta_kind = 0;
+    uint64_t ta_word = 0;
+    void note_ta_view(uint64_t word, uint8_t kind) {
+        if (!ta_word) { ta_word = word; ta_kind = kind; }
+        else if (ta_word != word || ta_kind != kind) ta_mixed = true;
+    }
 
     // SetNamed-only: caches adding a brand-new own property (a shape
     // transition), keyed by the shape BEFORE the add. `proto_epoch` is
@@ -1099,6 +1107,11 @@ struct BytecodeChunk {
         // that reads the chunk: it depends on the bytecode alone. Read and written under opt's own lock (a build can run on the compile thread).
         std::shared_ptr<const std::vector<uint64_t>> live_cache;
         uint32_t live_cache_regs = 0;
+        // The same for opt::exact_liveness (what the interpreter reads of each register other than through ToInt32).
+        std::shared_ptr<const std::vector<uint64_t>> exact_cache;
+        uint32_t exact_cache_regs = 0;
+        std::shared_ptr<const std::vector<uint64_t>> sign_cache;     // (and for its weaker form, the sign of a zero)
+        uint32_t sign_cache_regs = 0;
         // The optimizing tier's function-entry hook: the chunk's bytes with the entry stop at the front, for the
         // frames that start through it.
         std::unique_ptr<uint8_t[]> entry_code;

@@ -65,6 +65,7 @@ public:
         // dead realm's watches are no longer consulted.
         regexp_proto_intact = false;
         promise_species_intact = false;
+        array_species_intact = false;
     }
 
     // ObjectFactory's prototypes, and the exact Function.prototype.call/apply a
@@ -123,6 +124,10 @@ public:
     Object* watched_promise_proto = nullptr;
     Object* watched_promise_ctor = nullptr;
     bool promise_species_intact = false;
+    // %Array%, whose Symbol.species, with %Array.prototype%.constructor, decides what ArraySpeciesCreate makes: while neither was written, a plain array of this
+    // realm (no own "constructor") gets a plain array of this realm, without the two reads and the accessor call.
+    Object* watched_array_ctor = nullptr;
+    bool array_species_intact = false;
 
     // The keyed collections' and weak references' prototypes.
     Object* map_proto = nullptr;

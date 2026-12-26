@@ -38,6 +38,7 @@ HeapBlock* HeapBlock::init(void* region, Heap* heap, CellKind kind,
     h.pure_origin = false;
     h.impure = false;
     h.lab_open = false;
+    h.any_marked = false;
     std::memset(h.bm, 0, sizeof(h.bm));
     std::memset(h.remembered_bitmap, 0, sizeof(h.remembered_bitmap));
     std::memset(h.impure_bitmap, 0, sizeof(h.impure_bitmap));
@@ -193,10 +194,12 @@ void HeapBlock::set_mark(const void* p) {
     size_t idx = slot_index(p);
     if (idx == SIZE_MAX) return;
     h_.bm[idx / 64].mark |= (1ULL << (idx % 64));
+    h_.any_marked = true;
 }
 
 void HeapBlock::clear_marks() {
     for (auto& b : h_.bm) b.mark = 0;
+    h_.any_marked = false;
 }
 
 bool HeapBlock::test_and_set_remembered(const void* p) {
