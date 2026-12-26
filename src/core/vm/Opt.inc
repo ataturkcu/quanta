@@ -552,6 +552,7 @@ struct Config {
     size_t death_wait_bytes = 512u << 10; // QUANTA_OPT_DEATH_WAIT_KB: code of a chunk's dead units past which the wait before its next build doubles with each such amount more
     uint32_t death_wait_max = 1u << 14; // QUANTA_OPT_DEATH_WAIT_MAX: the longest wait, in offers
     bool entry_rearm = true;           // QUANTA_OPT_ENTRY_REARM=0: a function whose entry unit is gone asks the tier at every call until it has a new one
+    bool store_in_bounds = true;       // QUANTA_OPT_STORE_IN_BOUNDS=0: an element store just after a read of the same element still checks its index
     bool int_only_sign = true;         // QUANTA_OPT_INT_ONLY_SIGN=0: a product named by a frame state keeps its sign test even where nothing after a deoptimization would see the sign of a zero
     bool int_only_wrap = true;         // QUANTA_OPT_INT_ONLY_WRAP=0: such a variable still keeps its sum from wrapping (only its products skip the sign test)
     bool int_only_states = true;       // QUANTA_OPT_INT_ONLY_STATES=0: every variable of a frame state names its value exactly, even one the interpreter reads only through ToInt32
@@ -887,6 +888,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DEATH_WAIT_KB")) c.death_wait_bytes = std::max<size_t>(1, static_cast<size_t>(std::atoi(e)) << 10);
         if (const char* e = std::getenv("QUANTA_OPT_DEATH_WAIT_MAX")) c.death_wait_max = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_ENTRY_REARM")) c.entry_rearm = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_STORE_IN_BOUNDS")) c.store_in_bounds = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INT_ONLY_SIGN")) c.int_only_sign = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INT_ONLY_WRAP")) c.int_only_wrap = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INT_ONLY_STATES")) c.int_only_states = std::atoi(e) != 0;
@@ -7063,6 +7065,39 @@ inline void Builder::elide_bounds() {
         }
     }
     if (config().log && elided) std::fprintf(stderr, "[opt] %u element reads need no range check\n", elided);
+    // `a[i] = f(a[i])`: an element store at an index of an array whose element the block has just read (or stored) at that index, with nothing between that can make
+    // the array's elements shorter (a call, the runtime, anything else that runs code of the program's or the engine's; an append grows them, which another store
+    // can do -- a store past the end is left out, so its cold path stands). The store's own range check and its cold path go.
+    if (config().store_in_bounds) {
+        auto keeps_length = [&](const Node& nd) {
+            if (pure(nd)) return true;
+            switch (nd.op) {
+            case K::MulI: case K::ModI: case K::AddF: case K::SubF: case K::MulF: case K::DivF: case K::NegF: case K::ModF: case K::BoxF64: case K::BoxBool:
+            case K::ToNum: case K::ToTagged: case K::ToBool: case K::LoadElem: case K::CheckEpoch: case K::EqTag: case K::NeTag: case K::EqF: case K::NeF:
+            case K::NotBool: case K::Truthy: case K::TruthyF: case K::IsNum: case K::IsFn: case K::CheckFn: case K::CheckBits: case K::MathF: case K::StoreReg: case K::StoreAcc:
+            case K::NotI: case K::CheckProto: case K::LoadProtoPoly: case K::LoadHolder:
+                return true;
+            default: return false;
+            }
+        };
+        uint32_t stores = 0;
+        for (int32_t B : g_.rpo) {
+            std::vector<std::pair<int32_t, int32_t>> seen;     // (array, index) the block has read at with a range check that held
+            for (int32_t id : g_.b[B].nodes) {
+                Node& nd = g_.n[id];
+                if (nd.dead) continue;
+                if (nd.op == K::LoadElem) { seen.push_back({resolve(nd.a), resolve(nd.b)}); continue; }
+                if (nd.op == K::StoreElem) {
+                    const std::pair<int32_t, int32_t> key{resolve(nd.a), resolve(nd.b)};
+                    if (std::find(seen.begin(), seen.end(), key) != seen.end()) { nd.imm2 = kInBounds; stores++; continue; }
+                    seen.clear();       // (a store that may go past the end runs its cold path, which may rebuild the elements)
+                    continue;
+                }
+                if (!keeps_length(nd)) seen.clear();
+            }
+        }
+        if (config().log && stores) std::fprintf(stderr, "[opt] %u element stores need no range check\n", stores);
+    }
     // A typed array's index checked not negative and read only as that index: the access compares it, zero-extended, with the length, which a negative one
     // fails as well (and leaves the same way), so the sign check goes.
     if (config().typed_nonneg) {
@@ -17500,9 +17535,17 @@ inline void Emitter::emit_node(int32_t id) {
         const Reg o = use_g(n.a, RAX);
         const Reg i = use_g(n.b, RCX);
         const Reg v = use_g(n.c, RDX);
+        a_.mov_load(R11, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+        if (n.imm2 == kInBounds) {
+            // (the block read this element of this array a moment ago, and nothing since can have made its elements shorter: Builder::elide_bounds)
+            if (i != RCX) a_.mov32(RCX, i);
+            a_.neg64(RCX);
+            a_.mov_store(mem_idx(R11, RCX, 8, -static_cast<int32_t>(JitObjectLayout::kElementBase * sizeof(Value))), v);
+            emit_barrier_check(n.c, o, v);
+            return;
+        }
         Label& cold = new_label();
         Label& done = new_label();
-        a_.mov_load(R11, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
         a_.cmp32_load(i, mem(R11, -static_cast<int32_t>(JitObjectLayout::kExtrasBack) + static_cast<int32_t>(JitObjectLayout::kElementsLengthOff)));
         a_.jcc(CC_AE, cold);
         if (i != RCX) a_.mov32(RCX, i);
