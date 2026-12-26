@@ -17344,7 +17344,11 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.jcc(CC_NE, slow);                     // that holds a value no cache has copied
                 a_.mov_store(mem(RAX, static_cast<int32_t>(JitObjectLayout::descriptor_value())), v);
                 if (!no_cell) {
-                    a_.mov(RAX, R11);
+                    // The container is the global object again: R11 held its descriptor's flags since the test above (with them in its place the barrier
+                    // was given the flags, a 1, for the object, which its filter took for no cell, so the store was never recorded; asking the block of
+                    // that address for its byte, it read page zero). RCX is still the entry.
+                    a_.mov_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::env())));
+                    a_.mov_load(RAX, mem(RAX, static_cast<int32_t>(JitEnvLayout::binding_object())));
                     emit_barrier_check(n.a, RAX, v, true);
                 }
                 a_.jmp(done);
