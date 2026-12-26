@@ -3232,8 +3232,10 @@ bool chunk_has_loop(const BytecodeChunk& chunk) noexcept {
 // nothing (206 MB), 12 cost 226, all of them 242, and the cause is not found (not the thunk's own memory: 3 MB over 99 builds; not the roots it holds, not the collector's cadence,
 // not the safepoint count; a rebuilt unit's generic string `+` and the collector's phase are what it follows).
 // Since then the collector's trigger has changed and the same script stays at 196 MB with 40, which takes 280M instructions (1.8%) off it: callees whose budget
-// ran out were going through the generic call path, over 400k calls.
-inline const uint32_t g_thunk_rebuild_total = [] { const char* e = std::getenv("QUANTA_THUNK_REBUILD_TOTAL"); return static_cast<uint32_t>(e ? std::atoi(e) : 40); }();
+// ran out were going through the generic call path, over 400k calls. 400 (Dec 26): GameBoy's opcode handlers are called from a dispatch table, and with 40 the
+// budget ran out on them: those whose thunks went stale were called through the helper for the rest of the run (GameBoy -4.6% with 400); the script stays at
+// 264-269 MB and 0.2% fewer instructions.
+inline const uint32_t g_thunk_rebuild_total = [] { const char* e = std::getenv("QUANTA_THUNK_REBUILD_TOTAL"); return static_cast<uint32_t>(e ? std::atoi(e) : 400); }();
 inline uint32_t g_thunk_rebuilt_total = 0;
 inline const uint32_t g_thunk_big_min_runs = [] { const char* e = std::getenv("QUANTA_THUNK_BIG_MIN_RUNS"); return static_cast<uint32_t>(e ? std::atoi(e) : 256); }();
 inline const uint32_t g_thunk_big_first_runs = [] { const char* e = std::getenv("QUANTA_THUNK_BIG_FIRST_RUNS"); return static_cast<uint32_t>(e ? std::atoi(e) : 4); }();
@@ -3271,11 +3273,15 @@ inline thread_local NativeThunkFront g_native_thunk_front[256] = {};
 // The thunks that calls at sites with more callees than ways were last given (helper_call_fn), by site and function: emptied with the front whenever a
 // thunk is made or let go, so no entry outlives its thunk.
 struct MegaCall { const JitCallIC* ic; uint64_t fn_bits; NativeThunk* nt; uint64_t gen; uint64_t shape; };      // shape: the call's argument count and `new` bit
+// (gen: the collection the entry was made after, or kMegaPinned for a function its thunk holds -- one that cannot have been freed while the thunk stands, so the entry
+// holds across collections: a dispatch table's functions, which every collection otherwise sent back through the helper one call each.)
+constexpr uint64_t kMegaPinned = ~0ull;
 constexpr size_t kMegaCalls = 1024;
 inline thread_local MegaCall g_mega_calls[kMegaCalls] = {};
-inline void native_thunk_front_clear() noexcept {
+// (mega false: a thunk was only made, which leaves every entry of the call table naming a thunk that stands.)
+inline void native_thunk_front_clear(bool mega = true) noexcept {
     for (auto& e : g_native_thunk_front) e = {0, nullptr};
-    for (auto& e : g_mega_calls) e = {nullptr, 0, nullptr, 0, 0};
+    if (mega) for (auto& e : g_mega_calls) e = {nullptr, 0, nullptr, 0, 0};
 }
 // A chunk whose closures stopped sharing their caches (shared_slot_refused): an entry the call sites found for its code is no longer every closure's, so the code ways that name it go.
 void forget_code_ways(const BytecodeChunk* chunk) noexcept {
@@ -5005,10 +5011,16 @@ static const void* build_call_scan() {
         a.and_imm(R8, 0x3F);
         a.cmp_load(R8, mem(R10, static_cast<int32_t>(offsetof(MegaCall, shape))));
         a.jcc(CC_NE, mega_miss);
+        Label gen_ok;
+        if (opt::config().mega_pinned) {
+            a.cmp_mem_imm(mem(R10, static_cast<int32_t>(offsetof(MegaCall, gen))), -1);      // kMegaPinned
+            a.jcc(CC_E, gen_ok);
+        }
         a.mov_imm64(R8, reinterpret_cast<uint64_t>(&Collector::sweep_generation_));
         a.mov_load(R8, mem(R8, 0));
         a.cmp_load(R8, mem(R10, static_cast<int32_t>(offsetof(MegaCall, gen))));
         a.jcc(CC_NE, mega_miss);
+        a.bind(gen_ok);
         a.mov_load(R10, mem(R10, static_cast<int32_t>(offsetof(MegaCall, nt))));
         a.cmp8_mem_imm(mem(R10, static_cast<int32_t>(offsetof(NativeThunk, ok))), 1);
         a.jcc(CC_NE, mega_miss);

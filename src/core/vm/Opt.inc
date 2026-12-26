@@ -747,6 +747,10 @@ struct Config {
     bool eq_tag_lean = true;           // QUANTA_OPT_EQ_LEAN=0: a same-bits comparison materializes a constant undefined and sets its answer through RAX
     bool this_bindings = true;         // QUANTA_OPT_THIS_BINDINGS=0: value numbering forgets the frame's `this` at any store, as for memory
     bool no_cold_sites = true;         // QUANTA_OPT_NO_COLD_SITES=0: a call in a block translated as a trap is inlined all the same (its callee's blocks are reached only from the trap)
+    bool slim_falls = true;            // QUANTA_OPT_SLIM_FALLS=0: a native entry's slim door jumps to the common part (the full door falls through)
+    bool entry_pairs = true;           // QUANTA_OPT_ENTRY_PAIRS=0: a native entry copies its arguments one at a time
+    bool mega_pinned = true;           // QUANTA_OPT_MEGA_PINNED=0: every entry of the table of calls at sites of many callees lapses at the next collection
+    bool mega_keep = true;             // QUANTA_OPT_MEGA_KEEP=0: making a thunk empties that table too (letting one go always does)
     bool elem_bfly = true;             // QUANTA_OPT_ELEM_BFLY=0: value numbering forgets array lengths and elements at any store, as for memory
     bool box_cold = true;              // QUANTA_OPT_BOX_COLD: BoxF64's NaN/infinity case out of line, one compare with memory
     uint32_t inline_depth = 7;         // QUANTA_OPT_DEPTH (6: Richards' handlers call the scheduler's small methods two levels below the call that picks the handler; 7: one more, which takes in the last of those (Richards -3.9%) and Box2D's vector helpers under its solver's calls (Box2D -7.7%))
@@ -850,6 +854,10 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DEPTH")) c.inline_depth = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_BOX_COLD")) c.box_cold = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ELEM_BFLY")) c.elem_bfly = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_MEGA_PINNED")) c.mega_pinned = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_MEGA_KEEP")) c.mega_keep = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_SLIM_FALLS")) c.slim_falls = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_ENTRY_PAIRS")) c.entry_pairs = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_NO_COLD_SITES")) c.no_cold_sites = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_THIS_BINDINGS")) c.this_bindings = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_EQ_LEAN")) c.eq_tag_lean = std::atoi(e) != 0;
@@ -9137,7 +9145,7 @@ inline size_t mega_call_index(const JitCallIC* ic, uint64_t fn_bits) { return ((
 inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, uint64_t this_bits, const uint64_t* argv) noexcept {
     if (const JitCallIC* mic = reinterpret_cast<const JitCallIC*>(argv[kCallFnIcSlot])) {
         const MegaCall& m = g_mega_calls[mega_call_index(mic, fn_bits)];
-        if (m.ic == mic && m.fn_bits == fn_bits && m.shape == (argv[kCallFnMetaSlot] & 0x3F) && m.gen == Collector::sweep_generation()) {
+        if (m.ic == mic && m.fn_bits == fn_bits && m.shape == (argv[kCallFnMetaSlot] & 0x3F) && (m.gen == kMegaPinned || m.gen == Collector::sweep_generation())) {
             NativeThunk* nt = m.nt;
             if (nt->ok && !nt->building && !nt->stale && !nt->closed) {
                 f->instr_pc = static_cast<uint32_t>(argv[kCallFnMetaSlot] >> 8);
@@ -9291,7 +9299,7 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                         nstate = 1;
                         if (!g_native_thunks.count(key)) {
                             g_native_thunks[key].reset(native_thunk_make(*f, fn, th, args, argc, is_new));
-                            native_thunk_front_clear();
+                            native_thunk_front_clear(!config().mega_keep);
                             if (!g_native_thunks[key] || (!g_native_thunks[key]->ok && !g_native_thunks[key]->building)) { nstate = 2; const_cast<BytecodeChunk*>(nc0)->native_off |= is_new ? 2 : 1; }       // (nothing to look for any more)
                         }
                     }
@@ -9299,7 +9307,7 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                     // another closure of the code, hot as well
                     ncalls = 0;
                     nmade++;
-                    if (!g_native_thunks.count(key)) { g_native_thunks[key].reset(native_thunk_make(*f, fn, th, args, argc, is_new)); native_thunk_front_clear(); }
+                    if (!g_native_thunks.count(key)) { g_native_thunks[key].reset(native_thunk_make(*f, fn, th, args, argc, is_new)); native_thunk_front_clear(!config().mega_keep); }
                 }
                 else if (nstate == 1 && nmade >= 3 && !is_new && nc0->direct) {
                     // Every thunk this code will have is made: a closure without one is called the stub's way from now on, not the helper's (its thunk is
@@ -9359,7 +9367,13 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                         ic->any = 1;
                     }
                 }
-                if (mslot && !(meta & 0x20)) *mslot = {mic, fn_bits, fnt, Collector::sweep_generation(), meta & 0x3F};     // (not a `fn.call(...)` site: its check that `call` is the original stays the body's)
+                if (mslot && !(meta & 0x20)) {
+                    // (A function the thunk holds stays alive while the thunk stands, and the thunk is not let go without the table being emptied: the entry needs no
+                    // collection count.)
+                    bool pinned = false;
+                    if (config().mega_pinned) for (const Value& h : fnt->held) if (std::bit_cast<uint64_t>(h) == fn_bits) { pinned = true; break; }
+                    *mslot = {mic, fn_bits, fnt, pinned ? kMegaPinned : Collector::sweep_generation(), meta & 0x3F};
+                }     // (not a `fn.call(...)` site: its check that `call` is the original stays the body's)
                 return fnt->entry(f, fn_bits, this_bits, argv);
             }
         }
@@ -18335,13 +18349,24 @@ inline void Emitter::emit_native_entry() {
     // Two doors into the same code. The one generated code calls keeps only the two registers the unit itself depends on (the allocator's are the caller's to save, and the
     // call site does for the values that live across it); the one C++ calls (the helper) keeps every callee-saved register, as a C function must.
     Label& common = new_label();
-    native_slim_off_ = static_cast<uint32_t>(a_.size());
-    a_.push(RBX); a_.push(R14);
-    a_.mov_imm32(R11, 1);
-    a_.jmp(common);
-    native_entry_off_ = static_cast<uint32_t>(a_.size());
-    a_.push(RBP); a_.push(RBX); a_.push(R12); a_.push(R13); a_.push(R14); a_.push(R15);
-    a_.mov_imm32(R11, 2);
+    if (config().slim_falls) {
+        // (The door generated code calls falls through into the common part; the one C++ calls, used far less, jumps to it.)
+        native_entry_off_ = static_cast<uint32_t>(a_.size());
+        a_.push(RBP); a_.push(RBX); a_.push(R12); a_.push(R13); a_.push(R14); a_.push(R15);
+        a_.mov_imm32(R11, 2);
+        a_.jmp(common);
+        native_slim_off_ = static_cast<uint32_t>(a_.size());
+        a_.push(RBX); a_.push(R14);
+        a_.mov_imm32(R11, 1);
+    } else {
+        native_slim_off_ = static_cast<uint32_t>(a_.size());
+        a_.push(RBX); a_.push(R14);
+        a_.mov_imm32(R11, 1);
+        a_.jmp(common);
+        native_entry_off_ = static_cast<uint32_t>(a_.size());
+        a_.push(RBP); a_.push(RBX); a_.push(R12); a_.push(R13); a_.push(R14); a_.push(R15);
+        a_.mov_imm32(R11, 2);
+    }
     a_.bind(common);
 #else
     native_entry_off_ = static_cast<uint32_t>(a_.size());
@@ -18382,7 +18407,16 @@ inline void Emitter::emit_native_entry() {
     a_.mov_store(mem(RBX, static_cast<int32_t>(kOffRegs)), RCX);
     a_.mov_store(mem(RCX, 0), R13);
     a_.mov_store(mem(RCX, 8), R15);
-    for (uint32_t i = 0; i < native_->argc; i++) {
+    uint32_t copied = 0;
+#ifndef QUANTA_JIT_ARCH_A64
+    if (config().entry_pairs)
+        // Two arguments at a time (XMM15 holds nothing at an entry).
+        for (; copied + 2 <= native_->argc; copied += 2) {
+            a_.movups_load(XMM15, mem(RBP, static_cast<int32_t>(8 * copied)));
+            a_.movups_store(mem(RCX, static_cast<int32_t>(16 + 8 * copied)), XMM15);
+        }
+#endif
+    for (uint32_t i = copied; i < native_->argc; i++) {
         a_.mov_load(RDX, mem(RBP, static_cast<int32_t>(8 * i)));
         a_.mov_store(mem(RCX, static_cast<int32_t>(16 + 8 * i)), RDX);
     }
@@ -18390,7 +18424,10 @@ inline void Emitter::emit_native_entry() {
     // calls, or by the interpreter after a deoptimization) link to it, and nothing of the caller's activation is touched.
     a_.mov_store(mem(RBX, static_cast<int32_t>(FrameOff::caller)), R12);
     a_.mov_store(mem(RBX, static_cast<int32_t>(FrameOff::base)), RBX);
+#ifdef QUANTA_JIT_ARCH_A64
     a_.xor32(RAX, RAX);
+#endif
+    // (x86: RAX is still 0 from the call information's store above)
     a_.mov_store(mem(RBX, static_cast<int32_t>(FrameOff::active)), RAX);
     a_.mov_store8(mem(RBX, static_cast<int32_t>(FrameOff::native_entered)), R11);
     a_.mov_imm64(R14, reinterpret_cast<uint64_t>(native_->rt));
