@@ -1107,6 +1107,11 @@ struct BytecodeChunk {
         // that reads the chunk: it depends on the bytecode alone. Read and written under opt's own lock (a build can run on the compile thread).
         std::shared_ptr<const std::vector<uint64_t>> live_cache;
         uint32_t live_cache_regs = 0;
+        // The same for opt::exact_liveness (what the interpreter reads of each register other than through ToInt32).
+        std::shared_ptr<const std::vector<uint64_t>> exact_cache;
+        uint32_t exact_cache_regs = 0;
+        std::shared_ptr<const std::vector<uint64_t>> sign_cache;     // (and for its weaker form, the sign of a zero)
+        uint32_t sign_cache_regs = 0;
         // The optimizing tier's function-entry hook: the chunk's bytes with the entry stop at the front, for the
         // frames that start through it.
         std::unique_ptr<uint8_t[]> entry_code;

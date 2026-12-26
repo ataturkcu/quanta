@@ -552,6 +552,9 @@ struct Config {
     size_t death_wait_bytes = 512u << 10; // QUANTA_OPT_DEATH_WAIT_KB: code of a chunk's dead units past which the wait before its next build doubles with each such amount more
     uint32_t death_wait_max = 1u << 14; // QUANTA_OPT_DEATH_WAIT_MAX: the longest wait, in offers
     bool entry_rearm = true;           // QUANTA_OPT_ENTRY_REARM=0: a function whose entry unit is gone asks the tier at every call until it has a new one
+    bool int_only_sign = true;         // QUANTA_OPT_INT_ONLY_SIGN=0: a product named by a frame state keeps its sign test even where nothing after a deoptimization would see the sign of a zero
+    bool int_only_wrap = true;         // QUANTA_OPT_INT_ONLY_WRAP=0: such a variable still keeps its sum from wrapping (only its products skip the sign test)
+    bool int_only_states = true;       // QUANTA_OPT_INT_ONLY_STATES=0: every variable of a frame state names its value exactly, even one the interpreter reads only through ToInt32
     bool native_front = true;          // QUANTA_OPT_NATIVE_FRONT=0: a plain call of a native goes through every check of the generic call first
     bool inline_str_length = true;     // QUANTA_OPT_INLINE_STR_LENGTH=0: a `.length` read left to the runtime calls the helper for a string too
     bool rt_ic = true;                 // QUANTA_OPT_RT_IC=0: a named read built before its site learned keeps no shape and slot of its own for the code to compare
@@ -884,6 +887,9 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DEATH_WAIT_KB")) c.death_wait_bytes = std::max<size_t>(1, static_cast<size_t>(std::atoi(e)) << 10);
         if (const char* e = std::getenv("QUANTA_OPT_DEATH_WAIT_MAX")) c.death_wait_max = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_ENTRY_REARM")) c.entry_rearm = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_INT_ONLY_SIGN")) c.int_only_sign = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_INT_ONLY_WRAP")) c.int_only_wrap = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_INT_ONLY_STATES")) c.int_only_states = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_NATIVE_FRONT")) c.native_front = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_STR_LENGTH")) c.inline_str_length = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_CALLS")) c.mega_calls = std::atoi(e) != 0;
@@ -1710,6 +1716,102 @@ inline void Builder::compute_liveness() {
         c.ic_feedback->live_cache = std::move(made);
         c.ic_feedback->live_cache_regs = F().nregs;
     }
+}
+
+// The registers (and the accumulator) whose value the interpreter may read exactly before it writes them, at each instruction of fn: the liveness above, but a read
+// by an operation that takes ToInt32 of its operands (&, |, ^, <<, >>, >>>, ~) does not count, and a copy (Ldar, Star, Mov) passes on what its destination
+// is read as. A value of such a register that is wrong only by a multiple of 2^32 or by the sign of a zero is the same value to everything that reads it
+// after a deoptimization. Parameters always count (an arguments object can read them).
+// With sign set, what is worked out is weaker: which registers may be read where the sign of a zero shows (a negative zero and a positive one are the same to a
+// comparison, a branch, a bitwise operation and an increment; a sum, a difference, a product or a remainder shows it only as far as its own result is read so;
+// String(-0) is "0", so a sum with a string does not show it either).
+inline std::vector<uint64_t> exact_liveness(const Func& fn, bool sign = false) {
+    const BytecodeChunk& c = *fn.chunk;
+    const uint8_t* code = c.code.data();
+    const size_t n = fn.insns.size();
+    const uint32_t fvars = fn.nregs + 1, acc = fn.nregs;
+    const uint32_t words = (fvars + 63) / 64;
+    std::vector<uint64_t> live(n * words, 0);
+    std::vector<Effects> eff(n);
+    for (size_t i = 0; i < n; i++) eff[i] = op_effects(static_cast<Op>(fn.insns[i].op), code, fn.insns[i].pc, fn.nregs, fn.nregs);
+    auto succs = [&](size_t i, int32_t out[2]) {
+        const Insn& in = fn.insns[i];
+        const Op op = static_cast<Op>(in.op);
+        int k = 0;
+        const int pos = branch_offset_pos(op);
+        if (pos >= 0) {
+            const int64_t t = static_cast<int64_t>(in.pc) + in.len + read_i16(code, in.pc + static_cast<uint32_t>(pos));
+            if (t >= 0 && t < static_cast<int64_t>(c.code.size()) && fn.insn_at[t] >= 0) out[k++] = fn.insn_at[t];
+        }
+        if (op != Op::Jump && op != Op::Return && op != Op::Throw && i + 1 < n) out[k++] = static_cast<int32_t>(i + 1);
+        return k;
+    };
+    std::vector<int32_t> handler_of(n, -1);
+    if (c.handlers) for (size_t i = 0; i < n; i++) {
+        uint32_t best_width = UINT32_MAX;
+        for (const auto& h : *c.handlers) {
+            const uint32_t pc = fn.insns[i].pc;
+            if (pc < h.start_pc || pc >= h.end_pc || h.handler_pc >= c.code.size() || fn.insn_at[h.handler_pc] < 0) continue;
+            if (h.end_pc - h.start_pc < best_width) { best_width = h.end_pc - h.start_pc; handler_of[i] = fn.insn_at[h.handler_pc]; }
+        }
+    }
+    auto get = [&](const std::vector<uint64_t>& t, uint32_t v) { return v < fvars && (t[v >> 6] >> (v & 63) & 1); };
+    auto put = [&](std::vector<uint64_t>& t, uint32_t v) { if (v < fvars) t[v >> 6] |= 1ull << (v & 63); };
+    auto clr = [&](std::vector<uint64_t>& t, uint32_t v) { if (v < fvars) t[v >> 6] &= ~(1ull << (v & 63)); };
+    std::vector<uint64_t> tmp(words);
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t ri = n; ri-- > 0;) {
+            std::fill(tmp.begin(), tmp.end(), 0);
+            int32_t sc[2];
+            const int ns = succs(ri, sc);
+            for (int k = 0; k < ns; k++)
+                for (uint32_t w = 0; w < words; w++) tmp[w] |= live[static_cast<size_t>(sc[k]) * words + w];
+            const Insn& in = fn.insns[ri];
+            const Op op = static_cast<Op>(in.op);
+            const Effects& e = eff[ri];
+            if (e.read_all) {
+                for (uint32_t v = 0; v < fvars; v++) put(tmp, v);
+            } else if (op == Op::BitAnd || op == Op::BitOr || op == Op::BitXor || op == Op::Shl || op == Op::Shr || op == Op::Sar || op == Op::BitNot) {
+                clr(tmp, acc);                     // (both operands taken ToInt32; the accumulator written)
+            } else if (sign && (op == Op::TestEq || op == Op::TestNe || op == Op::TestStrictEq || op == Op::TestStrictNe || op == Op::TestLt || op == Op::TestGt ||
+                                op == Op::TestLe || op == Op::TestGe || op == Op::Inc || op == Op::Dec || op == Op::LogicalNot)) {
+                clr(tmp, acc);
+            } else if (sign && (op == Op::JumpIfTrue || op == Op::JumpIfFalse)) {
+                // (a zero of either sign is false; the accumulator is not written)
+            } else if (sign && (op == Op::Add || op == Op::Sub || op == Op::Mul || op == Op::Mod)) {
+                const bool a = get(tmp, acc);
+                clr(tmp, acc);
+                if (a) { put(tmp, code[in.pc + 1]); put(tmp, acc); }
+            } else if (sign && (op == Op::Neg || op == Op::ToNumber || op == Op::ToNumeric)) {
+                // (the accumulator in and out: read so as far as its result is)
+            } else if (op == Op::Ldar) {
+                const bool a = get(tmp, acc);
+                clr(tmp, acc);
+                if (a) put(tmp, code[in.pc + 1]);
+            } else if (op == Op::Star) {
+                const uint32_t r = code[in.pc + 1];
+                const bool b = get(tmp, r);
+                clr(tmp, r);
+                if (b) put(tmp, acc);
+            } else if (op == Op::Mov) {
+                const uint32_t r1 = code[in.pc + 1], r2 = code[in.pc + 2];
+                const bool b = get(tmp, r2);
+                clr(tmp, r2);
+                if (b) put(tmp, r1);
+            } else {
+                for (uint8_t k = 0; k < e.nw; k++) clr(tmp, e.w[k]);
+                for (uint8_t k = 0; k < e.nr; k++) put(tmp, e.r[k]);
+            }
+            if (handler_of[ri] >= 0)
+                for (uint32_t w = 0; w < words; w++) tmp[w] |= live[static_cast<size_t>(handler_of[ri]) * words + w];
+            for (uint32_t p = 0; p < c.parameter_count && p < fvars; p++) put(tmp, p);
+            uint64_t* dst = &live[ri * words];
+            for (uint32_t w = 0; w < words; w++)
+                if (dst[w] != tmp[w]) { dst[w] = tmp[w]; changed = true; }
+        }
+    }
+    return live;
 }
 
 // ===========================================================================
@@ -7094,6 +7196,40 @@ inline void Builder::truncate_arith() {
     struct Use { int32_t user; uint8_t slot; };
     std::vector<std::vector<Use>> uses(N);
     std::vector<uint8_t> named(N, 0);
+    std::vector<uint8_t> named_wrap(N, 0);
+    std::vector<uint8_t> named_sign(N, 0);     // (named by a frame state whose variable the interpreter may read where the sign of a zero shows)     // (named by any frame state: a sum that wraps must not be one, or the range analysis loses what it proved of it)
+    // (A variable of a frame state that the interpreter reads only through ToInt32 after a deoptimization there does not name its value: exact_liveness.)
+    std::unordered_map<int32_t, std::vector<uint64_t>> exact, exact_sign;
+    auto int_only_def = [&](const State& st, uint32_t var, bool sign) -> bool {
+        if (!config().int_only_states || st.func < 0 || static_cast<size_t>(st.func) >= g_.funcs.size()) return false;
+        const Func& fn = g_.funcs[st.func];
+        if (!fn.chunk || var < fn.var_base || var > fn.var_base + fn.nregs || st.pc >= fn.insn_at.size() || fn.insn_at[st.pc] < 0) return false;
+        auto& table = sign ? exact_sign : exact;
+        auto it = table.find(st.func);
+        if (it == table.end()) {
+            // (kept with the chunk, as its liveness is: it depends on the bytecode alone)
+            auto* icf = fn.chunk->ic_feedback.get();
+            std::shared_ptr<const std::vector<uint64_t>> have;
+            if (config().live_cache && icf) {
+                std::lock_guard<std::mutex> lock(live_cache_mutex());
+                if ((sign ? icf->sign_cache_regs : icf->exact_cache_regs) == fn.nregs) have = sign ? icf->sign_cache : icf->exact_cache;
+            }
+            if (have && have->size() == fn.insns.size() * ((fn.nregs + 1 + 63) / 64)) {
+                it = table.emplace(st.func, *have).first;
+            } else {
+                it = table.emplace(st.func, exact_liveness(fn, sign)).first;
+                if (config().live_cache && icf) {
+                    auto made = std::make_shared<const std::vector<uint64_t>>(it->second);
+                    std::lock_guard<std::mutex> lock(live_cache_mutex());
+                    (sign ? icf->sign_cache : icf->exact_cache) = std::move(made);
+                    (sign ? icf->sign_cache_regs : icf->exact_cache_regs) = fn.nregs;
+                }
+            }
+        }
+        const uint32_t local = var - fn.var_base, words = (fn.nregs + 1 + 63) / 64;
+        const size_t at = static_cast<size_t>(fn.insn_at[st.pc]) * words + (local >> 6);
+        return at < it->second.size() && !((it->second[at] >> (local & 63)) & 1);
+    };
     bool any = false;
     for (int32_t blk : g_.rpo) {
         for (int32_t id : g_.b[blk].nodes) {
@@ -7101,13 +7237,23 @@ inline void Builder::truncate_arith() {
             if (nd.dead) continue;
             const int32_t ops[3] = {resolve(nd.a), resolve(nd.b), resolve(nd.c)};
             for (uint8_t k = 0; k < 3; k++) if (ops[k] >= 0) uses[ops[k]].push_back({id, k});
-            for (int32_t in : nd.ins) { const int32_t r = resolve(in); if (r >= 0) named[r] = 1; }
+            for (int32_t in : nd.ins) { const int32_t r = resolve(in); if (r >= 0) named[r] = named_sign[r] = 1; }
             if (nd.state >= 0 && static_cast<size_t>(nd.state) < g_.states.size())
-                for (const auto& d : g_.states[nd.state].defs) { const int32_t r = resolve(d.second); if (r >= 0) named[r] = 1; }
+                for (const auto& d : g_.states[nd.state].defs) {
+                    const int32_t r = resolve(d.second);
+                    if (r < 0) continue;
+                    named_wrap[r] = 1;
+                    if (named[r] && named_sign[r]) continue;
+                    // (asked only of int32 arithmetic, whose readers this pass looks at: the analysis is the costly part of a large chunk's build)
+                    const Node& vn = g_.n[r];
+                    const bool arith = (vn.op == K::AddI || vn.op == K::SubI || vn.op == K::MulI) && vn.rep == Rep::I32;
+                    if (!named[r] && (!arith || !int_only_def(g_.states[nd.state], d.first, false))) named[r] = 1;
+                    if (!named_sign[r] && (!arith || !int_only_def(g_.states[nd.state], d.first, true))) named_sign[r] = 1;
+                }
             if ((nd.op == K::AddI || nd.op == K::SubI || nd.op == K::MulI) && nd.rep == Rep::I32) any = true;
         }
         const int32_t tc = resolve(g_.b[blk].term.cond);
-        if (tc >= 0) named[tc] = 1;
+        if (tc >= 0) named[tc] = named_sign[tc] = 1;
     }
     if (!any) return;
     auto bitwise = [](K op) { return op == K::AndI || op == K::OrI || op == K::XorI || op == K::ShlI || op == K::SarI || op == K::ShrI; };
@@ -7119,7 +7265,7 @@ inline void Builder::truncate_arith() {
     std::vector<uint8_t> wrap(N, 0);
     for (size_t id = 0; id < N; id++) {
         const Node& nd = g_.n[id];
-        if (!nd.dead && (nd.op == K::AddI || nd.op == K::SubI) && nd.rep == Rep::I32 && !named[id] && !uses[id].empty()) wrap[id] = 1;
+        if (!nd.dead && (nd.op == K::AddI || nd.op == K::SubI) && nd.rep == Rep::I32 && !named[id] && !(config().int_only_wrap ? false : named_wrap[id]) && !uses[id].empty()) wrap[id] = 1;
     }
     for (bool changed = true; changed;) {
         changed = false;
@@ -7155,7 +7301,7 @@ inline void Builder::truncate_arith() {
     std::vector<uint8_t> blind(N, 0);
     for (size_t id = 0; id < N; id++) {
         const Node& nd = g_.n[id];
-        if (!nd.dead && (nd.op == K::AddI || nd.op == K::SubI) && nd.rep == Rep::I32 && !named[id]) blind[id] = 1;
+        if (!nd.dead && (nd.op == K::AddI || nd.op == K::SubI) && nd.rep == Rep::I32 && !(config().int_only_sign ? named_sign[id] : named[id])) blind[id] = 1;
     }
     auto blind_use = [&](int32_t v, const Use& u) {
         const Node& un = g_.n[u.user];
@@ -7181,7 +7327,7 @@ inline void Builder::truncate_arith() {
         Node& nd = g_.n[id];
         if (nd.dead) continue;
         if (wrap[id] && nd.imm != kWrapI32) { nd.imm = kWrapI32; nd.state = -1; wrapped++; }
-        else if (nd.op == K::MulI && nd.rep == Rep::I32 && !named[id] && !uses[id].empty()) {
+        else if (nd.op == K::MulI && nd.rep == Rep::I32 && !(config().int_only_sign ? named_sign[id] : named[id]) && !uses[id].empty()) {
             bool ok = true;
             for (const Use& u : uses[id]) if (!blind_use(static_cast<int32_t>(id), u)) { ok = false; break; }
             if (ok) { nd.imm2 = kNoNegZero; nozero++; }
