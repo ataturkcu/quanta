@@ -2089,6 +2089,10 @@ void ReportExternalAllocation(size_t bytes) {
     Heap::note_offheap_bytes(bytes);
 }
 
+void SetMemoryMode(MemoryMode mode) {
+    Heap::set_lean(mode == MemoryMode::Lean);
+}
+
 // ---- Errors ---------------------------------------------------------------
 
 void ThrowTypeError(Context& ctx, const std::string& message) {

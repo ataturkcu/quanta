@@ -1052,6 +1052,14 @@ ErrorInfo InspectError(Context& ctx, const Value& thrown);
 // reset by each major collection.
 void ReportExternalAllocation(size_t bytes);
 
+// How the collector weighs memory against speed. Speed, the default, lets 24 MB of young cells pile up between collections and keeps the pages of the blocks
+// it frees for the next ones. Lean is for a host that holds a heap for each of many pages (a browser): young cells up to an eighth of what is live (8 MB at
+// the least), no huge pages, the pages of the blocks that a major collection freed given back to the system, and a compile thread's idle pages given back when
+// its queue runs dry. A browser's heavy page with 26 MB live peaked at 195 MB of the process and at 164 MB lean. Set it before the first Isolate is made; the
+// environment variable QUANTA_MEMORY=lean or speed overrides it.
+enum class MemoryMode { Speed, Lean };
+void SetMemoryMode(MemoryMode mode);
+
 // ---- Errors ---------------------------------------------------------------
 
 void ThrowTypeError(Context& ctx, const std::string& message);
