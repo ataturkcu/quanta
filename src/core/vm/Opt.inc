@@ -740,6 +740,7 @@ struct Config {
     uint32_t poly_deep_insns = 100;
     bool made_obj_check = true;        // QUANTA_OPT_MADE_OBJ=0: CheckObj of an object the unit has just made checks its tag like any other
     bool poly_newest = false;          // QUANTA_OPT_POLY_NEWEST=1: a polymorphic own read or store tries the shape the site learned last first (off: in the site's order, which the interpreter keeps with the entry that served last at the front, QUANTA_IC_MRU)
+    bool poly_first_inline = true;     // QUANTA_OPT_POLY_FIRST=0: every shape of a polymorphic own read in line, one after the other
     bool box_cold = true;              // QUANTA_OPT_BOX_COLD: BoxF64's NaN/infinity case out of line, one compare with memory
     uint32_t inline_depth = 7;         // QUANTA_OPT_DEPTH (6: Richards' handlers call the scheduler's small methods two levels below the call that picks the handler; 7: one more, which takes in the last of those (Richards -3.9%) and Box2D's vector helpers under its solver's calls (Box2D -7.7%))
     // Below the first level of inlining only small callees go in: large bodies nested inside large bodies cost more in code and in guards that fail than the calls they save.
@@ -840,6 +841,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DEEPLEAF")) c.deep_leaf_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_DEPTH")) c.inline_depth = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_BOX_COLD")) c.box_cold = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_POLY_FIRST")) c.poly_first_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_POLY_NEWEST")) c.poly_newest = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MADE_OBJ")) c.made_obj_check = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RECUR")) c.inline_recursion = static_cast<uint32_t>(std::atoi(e));
@@ -16217,6 +16219,55 @@ inline void Emitter::emit_node(int32_t id) {
             a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
             a_.jcc(CC_NE, dl);
         }
+        if (config().poly_first_inline && p.n >= 2 && !side[0] && !in_cold_flush_) {
+            // The first case in line, falling through; the others in a piece of their own (as K::LoadPoly).
+            std::vector<uint8_t> known(p.n, 0);
+            for (uint8_t k = 0; k < p.n; k++) {
+                const auto fi = g_.shape_facts.find(p.word[k] & ~uint64_t(31));
+                known[k] = p.kind[k] == 4 || (fi != g_.shape_facts.end() && (fi->second.first & Shape::kFactMixed) && fi->second.second == p.proto[k]);
+            }
+            auto one = [this, o, d](const Graph::ProtoPoly& q, uint8_t k, bool kp, Label& miss) {
+                cmp_word(RCX, q.word[k], RDX);
+                a_.jcc(CC_NE, miss);
+                if (!kp) {
+                    a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitObjectLayout::proto())));
+                    a_.shr_imm(RDX, 4);
+                    a_.shl_imm(RDX, 4);
+                    a_.mov_imm64(R11, q.proto[k]);
+                    a_.cmp(RDX, R11);
+                    a_.jcc(CC_NE, miss);
+                }
+                if (q.kind[k] == 0) {
+                    a_.mov_imm64(RDX, q.holder[k]);
+                    a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                    a_.mov_load(d, mem(RDX, static_cast<int32_t>(q.slot[k] * sizeof(Value))));
+                } else if (q.kind[k] == 4) {
+                    a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                    a_.mov_load(d, mem(RDX, static_cast<int32_t>(q.slot[k] * sizeof(Value))));
+                } else if (q.kind[k] == 1 || q.kind[k] == 3) {
+                    a_.mov_imm64(d, q.value[k]);
+                } else {
+                    a_.mov_imm64(d, std::bit_cast<uint64_t>(Value()));
+                }
+            };
+            Label& rest = new_label();
+            one(p, 0, known[0] != 0, rest);
+            const Graph::ProtoPoly pc = p;
+            cold_.push_back([this, pc, known, one, &rest, &done, &dl]() {
+                a_.bind(rest);
+                // (RCX still holds the shape word: the first case's proto test, when it fails, has only used RDX and R11)
+                for (uint8_t k = 1; k < pc.n; k++) {
+                    Label& miss = new_label();
+                    one(pc, k, known[k] != 0, miss);
+                    a_.jmp(done);
+                    a_.bind(miss);
+                }
+                a_.jmp(dl);
+            });
+            a_.bind(done);
+            commit_g(id, d);
+            return;
+        }
         for (uint8_t k = 0; k < p.n; k++) {
             Label& miss = new_label();
             cmp_word(RCX, p.word[k], RDX);
@@ -16266,6 +16317,43 @@ inline void Emitter::emit_node(int32_t id) {
         if (!all_nodesc) {
             a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
             a_.jcc(CC_NE, dl);
+        }
+        if (config().poly_first_inline && p.n >= 2 && !in_cold_flush_) {
+            // The first shape (the one the site met last, Interpreter's g_ic_mru) in line, falling through; the others and the miss in a piece of their own.
+            Label& rest = new_label();
+            cmp_word(RCX, p.word[0], RDX);
+            a_.jcc(CC_NE, rest);
+            a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            a_.mov_load(d, mem(RCX, static_cast<int32_t>(p.slot[0] * sizeof(Value))));
+            Graph::Poly pc = p;
+            JitCode::OptUnit::RtDesc* md = p.miss;
+            cold_.push_back([this, o, d, pc, md, &rest, &done, &dl]() {
+                a_.bind(rest);
+                for (uint8_t k = 1; k < pc.n; k++) {
+                    Label& miss = new_label();
+                    cmp_word(RCX, pc.word[k], RDX);
+                    a_.jcc(CC_NE, miss);
+                    a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                    a_.mov_load(d, mem(RCX, static_cast<int32_t>(pc.slot[k] * sizeof(Value))));
+                    a_.jmp(done);
+                    a_.bind(miss);
+                }
+                if (!md) { a_.jmp(dl); return; }
+                int32_t bytes;
+                save_live(bytes);
+                if (o != abi::A0) a_.mov(abi::A0, o);
+                a_.mov_imm64(abi::A1, reinterpret_cast<uint64_t>(md));
+                call_c(reinterpret_cast<const void*>(&helper_poly_miss));
+                restore_live(bytes);
+                a_.mov_imm64(RCX, kPolyMissNone);
+                a_.cmp(RAX, RCX);
+                a_.jcc(CC_E, dl);
+                if (d != RAX) a_.mov(d, RAX);
+                a_.jmp(done);
+            });
+            a_.bind(done);
+            commit_g(id, d);
+            return;
         }
         for (uint8_t k = 0; k < p.n; k++) {
             Label& miss = new_label();
@@ -17485,6 +17573,51 @@ inline void Emitter::emit_node(int32_t id) {
         Label& dl = deopt_label(n.state);
         Label& done = new_label();
         a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::shape())));
+        if (config().poly_first_inline && sp.n >= 2 && !in_cold_flush_) {
+            // The first shape in line, falling through to the barrier; the others in a piece of their own (as K::LoadPoly).
+            auto body = [this, o, v](const Graph::StorePolyDesc& d, uint8_t k, Label& dl2) {
+                if (d.kind[k] == 0) {
+                    a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors | Object::kUsedAsPrototype));
+                    a_.jcc(CC_NE, dl2);
+                    a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                    a_.mov_store(mem(RCX, static_cast<int32_t>(d.slot[k] * sizeof(Value))), v);
+                } else {
+                    a_.mov_imm64(R11, d.proto[k]);
+                    a_.cmp_load(R11, mem(o, static_cast<int32_t>(JitObjectLayout::proto())));
+                    a_.jcc(CC_NE, dl2);
+                    a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                    a_.test(RCX, RCX);
+                    a_.jcc(CC_E, dl2);
+                    a_.mov_load32(R11, mem(RCX, -static_cast<int32_t>(sizeof(Value))));
+                    a_.and32_imm(R11, 0x1FFFFFFF);
+                    a_.cmp32_imm(R11, static_cast<int32_t>(d.slot[k]));
+                    a_.jcc(CC_B, dl2);
+                    a_.mov_store(mem(RCX, static_cast<int32_t>((d.slot[k] - 1) * sizeof(Value))), v);
+                    a_.mov_imm64(R11, d.to[k] | static_cast<uint64_t>(Object::ObjectType::Ordinary));
+                    a_.mov_store(mem(o, static_cast<int32_t>(JitObjectLayout::shape())), R11);
+                }
+            };
+            Label& rest = new_label();
+            cmp_word(RCX, sp.word[0], R11);
+            a_.jcc(CC_NE, rest);
+            body(sp, 0, dl);
+            const Graph::StorePolyDesc spc = sp;
+            cold_.push_back([this, spc, body, &rest, &done, &dl]() {
+                a_.bind(rest);
+                for (uint8_t k = 1; k < spc.n; k++) {
+                    Label& miss = new_label();
+                    cmp_word(RCX, spc.word[k], R11);
+                    a_.jcc(CC_NE, miss);
+                    body(spc, k, dl);
+                    a_.jmp(done);
+                    a_.bind(miss);
+                }
+                a_.jmp(dl);
+            });
+            a_.bind(done);
+            emit_barrier_check(n.b, o, v, false, fresh_store(id));
+            return;
+        }
         for (uint8_t k = 0; k < sp.n; k++) {
             Label& miss = new_label();
             cmp_word(RCX, sp.word[k], R11);
