@@ -739,6 +739,7 @@ struct Config {
     // the one whose cost is the call itself (Richards' task.run, four handlers of about sixty instructions each called two million times): inlined, it is a few checks.
     uint32_t poly_deep_insns = 100;
     bool made_obj_check = true;        // QUANTA_OPT_MADE_OBJ=0: CheckObj of an object the unit has just made checks its tag like any other
+    bool poly_newest = false;          // QUANTA_OPT_POLY_NEWEST=1: a polymorphic own read or store tries the shape the site learned last first (off: in the site's order, which the interpreter keeps with the entry that served last at the front, QUANTA_IC_MRU)
     bool box_cold = true;              // QUANTA_OPT_BOX_COLD: BoxF64's NaN/infinity case out of line, one compare with memory
     uint32_t inline_depth = 7;         // QUANTA_OPT_DEPTH (6: Richards' handlers call the scheduler's small methods two levels below the call that picks the handler; 7: one more, which takes in the last of those (Richards -3.9%) and Box2D's vector helpers under its solver's calls (Box2D -7.7%))
     // Below the first level of inlining only small callees go in: large bodies nested inside large bodies cost more in code and in guards that fail than the calls they save.
@@ -837,6 +838,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DEEPINSNS")) c.deep_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_DEPTH")) c.inline_depth = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_BOX_COLD")) c.box_cold = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_POLY_NEWEST")) c.poly_newest = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MADE_OBJ")) c.made_obj_check = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RECUR")) c.inline_recursion = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_HOIST")) { c.hoist = e[0] && e[0] != '0'; c.hoist_every = e[0] == '2'; }
@@ -3228,6 +3230,12 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                 p.slot[k] = fb.entries[k].slot_index;
             }
             p.n = fb.count;
+            if (config().poly_newest) {
+                // (The shape learned last first: an object that gained a property after the site first saw it -- a program's one big object, set up in steps -- has
+                // the newest shape from then on, and the older ones are seldom or never met again.)
+                std::reverse(p.word, p.word + p.n);
+                std::reverse(p.slot, p.slot + p.n);
+            }
             if (plain) {
                 if (config().poly_miss) {
                     auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
@@ -3334,6 +3342,10 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                 const auto& e = fb.entries[k];
                 if (e.is_accessor || (e.word & FeedbackBody::Entry::kSlow) || (e.word & FeedbackBody::Entry::kTypeBits) != ord) { plain = false; break; }
                 sp.word[sp.n] = e.word; sp.kind[sp.n] = 0; sp.slot[sp.n] = e.slot_index; sp.n++;
+            }
+            if (config().poly_newest && plain) {
+                std::reverse(sp.word, sp.word + sp.n);
+                std::reverse(sp.slot, sp.slot + sp.n);
             }
             uint64_t epoch = 0;
             for (uint8_t k = 0; k < fb.transition_count && plain; k++) {

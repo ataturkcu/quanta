@@ -3135,6 +3135,11 @@ const bool g_inline_calls_enabled = [] {
     return !(e && e[0] == '0');
 }();
 inline bool inline_calls_enabled() { return g_inline_calls_enabled; }
+// A polymorphic named read's site keeps the entry that served last at the front (QUANTA_IC_MRU=0: in the order the site learned them).
+const bool g_ic_mru = [] {
+    const char* e = std::getenv("QUANTA_IC_MRU");
+    return !(e && e[0] == '0');
+}();
 
 // Words one frame reserves: `this` and a pad word (so the registers start 16-aligned), then the
 // registers rounded up to the four init_register_bank writes at a time.
@@ -9582,6 +9587,12 @@ QUANTA_HANDLER Value h_GetNamedRest(HANDLER_PARAMS) {
                 if (const Value* slot = obj->get_shape_slot_unchecked(cand.slot_index)) {
                     if (!cand.is_accessor) {
                         acc = *slot;
+                        // (The entry that served comes first from now on: the fast handler tries that one alone, and the optimizing tier tries its shapes in
+                        // the site's order, so the one the program is meeting now is the first compare of both.)
+                        if (k && g_ic_mru) {
+                            FeedbackBody& wb = f.chunk->feedback[read_u16(code, pc + 4)].ensure();
+                            std::swap(wb.entries[0], wb.entries[k]);
+                        }
                         FUSED_TAIL(6);
                     }
                     // An own accessor pair holds its getter in the slot; a
@@ -9661,10 +9672,18 @@ QUANTA_HANDLER Value h_GetNamedRest(HANDLER_PARAMS) {
                         if (pe.from_descriptor) {
                             if (pe.desc_epoch == Object::descriptor_epoch()) {
                                 acc = pe.cached_value;
+                                if (k && g_ic_mru) {
+                                    FeedbackBody& wb = f.chunk->feedback[read_u16(code, pc + 4)].ensure();
+                                    std::swap(wb.proto_entries[0], wb.proto_entries[k]);
+                                }
                                 FUSED_TAIL(6);
                             }
                         } else if (const Value* hs = pe.holder->get_shape_slot_unchecked(pe.slot_index)) {
                             acc = *hs;
+                            if (k && g_ic_mru) {
+                                FeedbackBody& wb = f.chunk->feedback[read_u16(code, pc + 4)].ensure();
+                                std::swap(wb.proto_entries[0], wb.proto_entries[k]);
+                            }
                             FUSED_TAIL(6);
                         }
                         break;
@@ -10015,6 +10034,10 @@ QUANTA_HANDLER Value h_SetNamedRest(HANDLER_PARAMS) {
                     write_barrier_for(obj, acc);
                     obj->note_slot_store(slot, acc);
                     *slot = acc;
+                    if (g_ic_mru) {      // (as for a read: the entry that served first from now on)
+                        FeedbackBody& wb = f.chunk->feedback[read_u16(code, pc + 4)].ensure();
+                        std::swap(wb.entries[0], wb.entries[k]);
+                    }
                     pc += 6;
                     DISPATCH();
                 }
