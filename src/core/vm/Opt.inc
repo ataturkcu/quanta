@@ -738,6 +738,7 @@ struct Config {
     // QUANTA_OPT_POLYDEEP=n: the largest callee of a polymorphic site below the root (deep_insns for a monomorphic one). A call that can go to several functions is
     // the one whose cost is the call itself (Richards' task.run, four handlers of about sixty instructions each called two million times): inlined, it is a few checks.
     uint32_t poly_deep_insns = 100;
+    bool made_obj_check = true;        // QUANTA_OPT_MADE_OBJ=0: CheckObj of an object the unit has just made checks its tag like any other
     bool box_cold = true;              // QUANTA_OPT_BOX_COLD: BoxF64's NaN/infinity case out of line, one compare with memory
     uint32_t inline_depth = 7;         // QUANTA_OPT_DEPTH (6: Richards' handlers call the scheduler's small methods two levels below the call that picks the handler; 7: one more, which takes in the last of those (Richards -3.9%) and Box2D's vector helpers under its solver's calls (Box2D -7.7%))
     // Below the first level of inlining only small callees go in: large bodies nested inside large bodies cost more in code and in guards that fail than the calls they save.
@@ -836,6 +837,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DEEPINSNS")) c.deep_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_DEPTH")) c.inline_depth = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_BOX_COLD")) c.box_cold = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_MADE_OBJ")) c.made_obj_check = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RECUR")) c.inline_recursion = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_HOIST")) { c.hoist = e[0] && e[0] != '0'; c.hoist_every = e[0] == '2'; }
         if (const char* e = std::getenv("QUANTA_OPT_ENTRY_ONLY")) c.entry_only = e[0] && e[0] != '0';
@@ -17241,6 +17243,19 @@ inline void Emitter::emit_node(int32_t id) {
         }
         const Reg s = use_g(n.a, RAX);
         const Reg d = def_g(id, RAX);
+#ifndef QUANTA_JIT_ARCH_A64
+        if (n.aux == 0 && config().made_obj_check && !fault_ok_[id]) {
+            // An object this unit has just made (`new`, an array or an object literal) has the object tag: the pointer is its low 48 bits, and there is nothing to check.
+            const K src = g_.n[n.a].op;
+            if (src == K::NewObject || src == K::NewArray || src == K::NewArrayConst || src == K::NewLiteral) {
+                a_.mov_imm64(RCX, static_cast<uint64_t>(0x7FF7u) << 48);
+                if (d != s) a_.mov(d, s);
+                a_.xor_(d, RCX);
+                commit_g(id, d);
+                return;
+            }
+        }
+#endif
 #ifdef QUANTA_JIT_ARCH_A64
         if (n.aux != 4) {
             // The tag against the top 16 bits (a shifted compare), then the pointer is the low 48 (one and): the operand stays intact for the deoptimization.
