@@ -9299,7 +9299,9 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
             uint8_t& nmade = is_new ? nch->native_new_made : nch->native_made;
             // (A construction's thunk is made for the constructor itself: the object it makes, its prototype and the method a forwarder calls are the function's own, and
             // several constructors share one code -- every class a `Class.create()` makes is the same forwarder.)
-            const bool by_fn = nc0->uses_lookup_cache || (is_new && config().new_thunk_by_fn);
+            // (A method that reads `super` is built into its thunk for that one function, its home object with it: a mixin applied twice is one code and two of them.
+            // Keyed by the code, the second found the first's thunk, failed its identity test and called itself through the same thunk until the stack was gone.)
+            const bool by_fn = nc0->uses_lookup_cache || nc0->uses_super || (is_new && config().new_thunk_by_fn);
             const void* id = by_fn ? static_cast<const void*>(fn) : static_cast<const void*>(ex);
             const uint8_t made_max = is_new && config().new_thunk_by_fn ? static_cast<uint8_t>(config().new_thunks_per_code) : 3;
             const uint64_t key = ((reinterpret_cast<uint64_t>(id) << 3) ^ argc) ^ (is_new ? 0x8000000000000000ull : 0);
@@ -18553,6 +18555,15 @@ inline void Emitter::emit_term(int32_t blk, size_t layout_index) {
     }
 }
 
+// Where a native entry goes instead when the stack is spent: the arguments are still where the call put them (A0 the caller's frame), and the answer is
+// helper_call_fn's "threw".
+#ifdef QUANTA_NATIVE_SLIM
+static uint64_t native_too_deep(VM::Frame* caller) {
+    caller->ctx->throw_range_error("Maximum call stack size exceeded");
+    return ~0ull;
+}
+#endif
+
 // The entry another unit's generated code calls (K::CallFn through a native thunk). C ABI like helper_call_fn: A0 the caller's frame, A1 the callee, A2 the receiver,
 // A3 the arguments. The unit's prologue, then the frame this call runs on is made in the native frame from the thunk's template, the registers of the thunk (the callee,
 // the receiver, the arguments) are written, and control goes to the unit's entry for pc 0. The value comes back in rax (the tail below), or one of the sentinels of helper_call_fn.
@@ -18580,6 +18591,25 @@ inline void Emitter::emit_native_entry() {
         a_.mov_imm32(R11, 2);
     }
     a_.bind(common);
+    // A native call nests on the stack of the thread (or fiber) and nothing else counts it: a recursion the interpreter would stop with a RangeError ran off the
+    // end. Checked before the frame is made; past the floor the registers pushed above are given back and the call ends as one that threw.
+    if (const char* const* floor = native_->rt->stack_floor) {
+        Label& room = new_label();
+        Label& slim = new_label();
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(floor));
+        a_.cmp_load(RSP, mem(RAX, 0));
+        a_.jcc(CC_AE, room);
+        a_.cmp32_imm(R11, 1);
+        a_.jcc(CC_E, slim);
+        a_.pop(R15); a_.pop(R14); a_.pop(R13); a_.pop(R12); a_.pop(RBX); a_.pop(RBP);
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&native_too_deep));
+        a_.jmp_reg(RAX);
+        a_.bind(slim);
+        a_.pop(R14); a_.pop(RBX);
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&native_too_deep));
+        a_.jmp_reg(RAX);
+        a_.bind(room);
+    }
 #else
     native_entry_off_ = static_cast<uint32_t>(a_.size());
     native_slim_off_ = native_entry_off_;
@@ -19443,7 +19473,7 @@ inline bool compile_submit(const BytecodeChunk& chunk, uint32_t pc, const Frame*
     j->pc = pc;
     j->native = native != nullptr;
     j->made = std::make_unique<JitCode::OptUnit>();
-    if (native) { j->ninfo = *native; j->ninfo.rt = j->made->rt.get(); }
+    if (native) { j->ninfo = *native; j->ninfo.rt = j->made->rt.get(); j->ninfo.rt->stack_floor = native_floor_address(); }
     j->owner = peek ? peek->owner : nullptr;
     j->has_peek = peek != nullptr;
     j->no_inline = std::move(no_inline);

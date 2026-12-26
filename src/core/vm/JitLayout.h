@@ -142,6 +142,7 @@ struct JitRt {
     uint64_t cmp_scratch = 0;          // optimizing tier: one word of a string compared inline (Emitter::str_bytes_eq), held while the other is read
     uint64_t cmp_cell_a = 0;           // ... and the two strings' cells
     uint64_t cmp_cell_b = 0;
+    const char* const* stack_floor = nullptr;   // where a native entry reads the floor of the stack it runs on (StackFloor.h); set for a thunk's unit
 };
 static_assert(sizeof(JitIC) == 64, "generated code scales an IC index by 64");
 
