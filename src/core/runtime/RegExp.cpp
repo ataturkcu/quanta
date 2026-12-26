@@ -1346,7 +1346,7 @@ struct StaleCaptureEntry {
     std::vector<int> parent;   // per capture, 1-based group number of its repeated parent or 0
     bool any = false;          // some capture has one: otherwise there is nothing to reset
 };
-constexpr size_t kStaleCaptureWays = 32;
+constexpr size_t kStaleCaptureWays = 1024;   // (a program with a few hundred patterns, each matched in turn, found its entry taken every time with fewer)
 thread_local StaleCaptureEntry g_stale_capture[kStaleCaptureWays];
 }
 

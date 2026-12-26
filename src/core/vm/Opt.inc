@@ -548,6 +548,7 @@ struct Config {
     bool unsigned_cmp = true;          // QUANTA_OPT_UNSIGNED_CMP=0: a comparison of two uint32 values stays a double comparison
     bool wrap_trees = true;            // QUANTA_OPT_WRAP_TREES=0: ToInt32 of a sum of sums of int32 values stays in doubles
     bool rt_own_inline = true;         // QUANTA_OPT_RT_OWN_INLINE=0: a named read left to the runtime reads no own slot in line
+    bool entry_rearm = true;           // QUANTA_OPT_ENTRY_REARM=0: a function whose entry unit is gone asks the tier at every call until it has a new one
     bool native_front = true;          // QUANTA_OPT_NATIVE_FRONT=0: a plain call of a native goes through every check of the generic call first
     bool inline_str_length = true;     // QUANTA_OPT_INLINE_STR_LENGTH=0: a `.length` read left to the runtime calls the helper for a string too
     bool rt_ic = true;                 // QUANTA_OPT_RT_IC=0: a named read built before its site learned keeps no shape and slot of its own for the code to compare
@@ -877,6 +878,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_TRUNC")) c.truncate_arith = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_OWN_INLINE")) c.rt_own_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_IC")) c.rt_ic = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_ENTRY_REARM")) c.entry_rearm = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_NATIVE_FRONT")) c.native_front = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_STR_LENGTH")) c.inline_str_length = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MEGA_CALLS")) c.mega_calls = std::atoi(e) != 0;

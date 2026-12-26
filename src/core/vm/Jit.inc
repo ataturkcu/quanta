@@ -5444,7 +5444,16 @@ int opt_fn_enter(Frame& f) {
     if (chunk.opt_entry == 3) {
         if (!entry_depth_ok()) return 0;
         const int r = opt_osr(f, 0, f.acc);
-        if (r == 0 && opt_refused().count({&chunk, 0})) opt_entry_settled(chunk, 2);
+        if (r == 0 && opt_refused().count({&chunk, 0})) { opt_entry_settled(chunk, 2); return r; }
+        // The unit this chunk was entered by is gone (thrown away after its guards failed, or reclaimed) and none was entered now: the chunk goes back to counting
+        // its calls, which costs a call next to nothing, instead of asking the tier at every call until a new unit is made (a compiler's run of a few hundred
+        // such functions spent more on the asking than on the calls).
+        if (r != 1 && r != 3 && opt::config().entry_rearm) {
+            bool live = false;
+            if (JitCode* jc = chunk.jit.get())
+                for (auto& u : jc->opt_units) { for (auto& e : u.entries) if (e.first == 0) { live = true; break; } if (live) break; }
+            if (!live) { chunk.opt_entry = 1; chunk.opt_calls = 0; }
+        }
         return r;
     }
     if (chunk.opt_entry != 1) return 0;
