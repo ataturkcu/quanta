@@ -66,6 +66,13 @@ using NativeFn = Value (*)(Context& ctx, Value thisValue, Args args, Value newTa
 // evaluated under: stack traces leave out its frames and those of the natives it calls. Before any script runs.
 void HideFromStackTraces(const std::string& filename);
 
+// A host may put an accessor in place of a property it defines only when a script first uses it (its getter defines the real property and
+// returns its value; its setter does the same, then sets it). Marking the getter and setter says so to the engine: a script that asks about
+// the property itself (Object.getOwnPropertyDescriptor(s), Object.defineProperty, Object.freeze and seal, preventExtensions, __lookupGetter__,
+// and their Reflect forms) sees the real property, which the engine makes first by calling the getter with the getter itself as its one argument
+// (which a property read never passes: the getter should then make the property and read nothing). False if `fn` is not a function.
+bool MarkLazyStub(const Value& fn);
+
 // One line of a stack trace. The position is the call the frame is making when
 // Isolate::SetSourcePositionTracking is on, and where its function is declared when it is not
 // (line and column are 0 when unknown).

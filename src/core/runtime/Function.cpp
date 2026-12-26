@@ -2578,3 +2578,28 @@ Position Function::body_start_position() const {
 }
 
 }
+
+namespace Quanta {
+
+bool Function::materialize_lazy_stub(Context& ctx, Object* obj, const std::string& key) {
+    if (!obj || obj->get_type() == Object::ObjectType::Proxy) return true;
+    PropertyDescriptor d = obj->get_property_descriptor(key);
+    if (!d.is_accessor_descriptor()) return true;
+    Object* getter = d.get_getter();
+    if (!getter || !getter->is_function() || !static_cast<Function*>(getter)->is_lazy_stub()) return true;
+    // (Given itself as its one argument, which a [[Get]] never passes: the stand-in makes the real property and reads nothing, whose getter might
+    // not accept `obj` as its receiver.)
+    Function* stub = static_cast<Function*>(getter);
+    stub->call(ctx, {Value(stub)}, Value(obj));
+    return !ctx.has_exception();
+}
+
+bool Function::materialize_lazy_stubs(Context& ctx, Object* obj) {
+    if (!obj || obj->get_type() == Object::ObjectType::Proxy) return true;
+    for (const std::string& key : obj->get_own_property_keys()) {
+        if (!materialize_lazy_stub(ctx, obj, key)) return false;
+    }
+    return true;
+}
+
+}  // namespace Quanta

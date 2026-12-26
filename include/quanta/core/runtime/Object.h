@@ -1893,6 +1893,10 @@ private:
     // neither. It lives in arrow_this_ below instead; this says it was
     // captured at all.
     bool has_arrow_this_ : 1 = false;
+    // The getter (or setter) of a property a host put in place of one it defines when it is first used (Embed::MarkLazyStub): what a script
+    // asks about the property itself rather than its value (its descriptor, a redefinition, freeze, seal) is about the real one, which running
+    // the getter makes. See materialize_lazy_stub.
+    bool is_lazy_stub_ : 1 = false;
     // Set eagerly the moment a genuine (non-const-marker) __closure_ property
     // is installed (see Function::set_property) -- has_closure_props()
     // becomes an O(1) check instead of scanning every own property key on
@@ -2276,6 +2280,12 @@ public:
     bool is_param_default() const { return is_param_default_; }
     void set_is_param_default(bool v) { is_param_default_ = v; }
     bool is_mapped_arguments_accessor() const { return is_mapped_arguments_accessor_; }
+    bool is_lazy_stub() const { return is_lazy_stub_; }
+    void set_lazy_stub() { is_lazy_stub_ = true; }
+    // If `key` of `obj` is a host's stand-in (see is_lazy_stub_), runs its getter, which puts the real property there. False if that threw.
+    static bool materialize_lazy_stub(Context& ctx, Object* obj, const std::string& key);
+    // The same for every own property of `obj`.
+    static bool materialize_lazy_stubs(Context& ctx, Object* obj);
     bool is_eval_native() const { return is_eval_native_; }
     void mark_eval_native() { is_eval_native_ = true; }
     bool has_construct_native() const { return has_construct_native_; }

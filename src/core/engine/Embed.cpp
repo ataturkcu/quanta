@@ -860,6 +860,12 @@ void HideFromStackTraces(const std::string& filename) {
     CallStack::hide_script(filename);
 }
 
+bool MarkLazyStub(const Value& fn) {
+    if (!fn.is_function()) return false;
+    fn.as_function()->set_lazy_stub();
+    return true;
+}
+
 void Isolate::SetSourcePositionTracking(bool on, bool exact_calls) {
     VM::set_position_tracking(on, exact_calls);
 }
