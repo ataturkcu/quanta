@@ -436,6 +436,7 @@ struct Avoid {
     // A chunk that has had units die waits a little longer for each before the next is made: `wait` offers are turned away (the interpreter goes on
     // and meets more of what the next build will guess at).
     uint32_t deaths = 0, wait = 0;
+    size_t dead_bytes = 0;                            // the code of the chunk's units that have died, all told
     // A unit of one of the chunk's loops kept being left at the loop's exit (frames that came in at the loop and go on in the interpreter after it): the next
     // loop units take in the rest of the function (Config::osr_rest).
     bool osr_rest = false;
@@ -548,6 +549,8 @@ struct Config {
     bool unsigned_cmp = true;          // QUANTA_OPT_UNSIGNED_CMP=0: a comparison of two uint32 values stays a double comparison
     bool wrap_trees = true;            // QUANTA_OPT_WRAP_TREES=0: ToInt32 of a sum of sums of int32 values stays in doubles
     bool rt_own_inline = true;         // QUANTA_OPT_RT_OWN_INLINE=0: a named read left to the runtime reads no own slot in line
+    size_t death_wait_bytes = 512u << 10; // QUANTA_OPT_DEATH_WAIT_KB: code of a chunk's dead units past which the wait before its next build doubles with each such amount more
+    uint32_t death_wait_max = 1u << 14; // QUANTA_OPT_DEATH_WAIT_MAX: the longest wait, in offers
     bool entry_rearm = true;           // QUANTA_OPT_ENTRY_REARM=0: a function whose entry unit is gone asks the tier at every call until it has a new one
     bool native_front = true;          // QUANTA_OPT_NATIVE_FRONT=0: a plain call of a native goes through every check of the generic call first
     bool inline_str_length = true;     // QUANTA_OPT_INLINE_STR_LENGTH=0: a `.length` read left to the runtime calls the helper for a string too
@@ -878,6 +881,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_TRUNC")) c.truncate_arith = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_OWN_INLINE")) c.rt_own_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_IC")) c.rt_ic = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_DEATH_WAIT_KB")) c.death_wait_bytes = std::max<size_t>(1, static_cast<size_t>(std::atoi(e)) << 10);
+        if (const char* e = std::getenv("QUANTA_OPT_DEATH_WAIT_MAX")) c.death_wait_max = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_ENTRY_REARM")) c.entry_rearm = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_NATIVE_FRONT")) c.native_front = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_STR_LENGTH")) c.inline_str_length = std::atoi(e) != 0;

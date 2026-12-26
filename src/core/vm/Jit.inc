@@ -4126,7 +4126,12 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
         }
         if (opt::config().log) std::fprintf(stderr, "[opt]   learning: kind %s gpc %u: %s, epoch rebuilds %u, evar %d\n", gkind ? gkind : "?", gpc, learned ? "new" : "already known", av.epoch_rebuilds, evar);
         if (learned) {
-            av.wait = av.deaths++;
+            // (The wait grows faster than the count of deaths once there have been a few: a big function with hundreds of sites learns one of them per death, and a
+            // build of it that waits longer has met more of them; a compiler's run spent tens of megabytes of code rebuilding a handful of such functions.)
+            // Only for a chunk whose units have come to megabytes of code between them: rebuilding a unit of a few kilobytes as soon as it has learned is what pays.
+            if (ui >= 0 && static_cast<size_t>(ui) < jc->opt_units.size()) av.dead_bytes += jc->opt_units[ui].code_bytes;
+            av.wait = av.dead_bytes < opt::config().death_wait_bytes ? av.deaths : std::min<uint32_t>(std::max<uint32_t>(av.deaths, 1) << std::min<uint32_t>(av.dead_bytes / opt::config().death_wait_bytes, 12), opt::config().death_wait_max);
+            av.deaths++;
             jc->opt_units[ui].entries.clear();         // the unit is dead; a later offer compiles it again
             chunk.direct = nullptr;
             refused.erase({&chunk, target});
