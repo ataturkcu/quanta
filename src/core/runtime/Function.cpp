@@ -312,6 +312,29 @@ bool Function::maker_has_private_brands() {
     return creator && creator->private_brands();
 }
 
+// make_plain_closure's state 4: a named function expression, whose scope is one of its own (made fresh for each closure, as instantiate_closure makes
+// it) holding its name, over the scope it is made in.
+Function* Function::make_self_named_closure(Context& ctx, const ClosureTemplate& tpl, Environment* env, bool ctx_is_borrowed) {
+    if (!env || (any_private_brands_ && maker_has_private_brands())) return nullptr;
+    if (ctx.is_in_param_eval()) return nullptr;
+    FunctionExecutable* exe = tpl.executable.get();
+    if (exe->name.empty()) exe->name = tpl.name;
+    else if (exe->name != tpl.name) return nullptr;
+    if (exe->outer_scope_chain != tpl.outer_scope_chain) exe->outer_scope_chain = tpl.outer_scope_chain;
+    exe->needs_self_binding = true;
+    exe->declared_length = tpl.declared_length;
+    const bool context_free = ctx_is_borrowed && !tpl.needs_own_context();
+    Context* cc = capture_closure_context(&ctx, context_free);
+    env->mark_referenced();
+    if (tpl.needs_outer_env) env->mark_escaped();
+    Environment* own = Environment::create(Environment::Type::Declarative, env, 0, 5);
+    Function* fn = new Function(PlainClosureTag{}, ExecutableRef<const FunctionExecutable>(tpl.executable), cc, own, true);
+    fn->name_is_empty_ = false;
+    own->create_binding(tpl.name, Value(fn), false, false, false);
+    if (ctx.is_strict_mode() || tpl.body_is_strict) fn->is_strict_ = true;
+    return fn;
+}
+
 Function* Function::make_plain_closure(Context& ctx, const ClosureTemplate& tpl, Environment* env,
                                        bool ctx_is_borrowed, const Value* inlined_this) {
     if (tpl.plain_closure_state != 1) {
@@ -322,18 +345,25 @@ Function* Function::make_plain_closure(Context& ctx, const ClosureTemplate& tpl,
             // QUANTA_PLAIN_ARROW=0: arrows are made by instantiate_closure.
             static const bool arrows = [] { const char* e = std::getenv("QUANTA_PLAIN_ARROW"); return !e || e[0] != '0'; }();
             if (!enabled) { tpl.plain_closure_state = 2; return nullptr; }
-            const bool common = tpl.executable && !tpl.is_async && !tpl.is_generator && !tpl.needs_self_binding &&
-                                !tpl.has_direct_eval && !tpl.is_class_element;
+            // QUANTA_PLAIN_SELF_NAMED=0: a named function expression is made by instantiate_closure.
+            static const bool self_named_ok = [] { const char* e = std::getenv("QUANTA_PLAIN_SELF_NAMED"); return !e || e[0] != '0'; }();
+            const bool base = tpl.executable && !tpl.is_async && !tpl.is_generator && !tpl.has_direct_eval && !tpl.is_class_element;
+            const bool common = base && !tpl.needs_self_binding;
             const bool plain = common && !tpl.is_arrow &&
                                (tpl.form == ClosureTemplate::Form::FunctionExpr ||
                                 tpl.form == ClosureTemplate::Form::Declaration);
+            // A named function expression (`var f = function g() {}`): the same closure, in a scope of its own that binds its name to it, which
+            // instantiate_closure makes the same way (state 4, with no image for the optimizing tier: that one copies a closure that has no such scope).
+            const bool self_named = self_named_ok && base && tpl.needs_self_binding && !tpl.is_arrow && !tpl.capture_free && !tpl.name.empty() &&
+                                    tpl.form == ClosureTemplate::Form::FunctionExpr;
             // A sync arrow is the same closure with the `this` of the code that makes it: state 3, which has no image for
             // the optimizing tier (that copies one closure's bytes, and an arrow's `this` is its own).
             const bool arrow = arrows && common && tpl.is_arrow && tpl.form == ClosureTemplate::Form::Arrow;
-            tpl.plain_closure_state = plain ? 1 : arrow ? 3 : 2;
-            if (!plain && !arrow) return nullptr;
+            tpl.plain_closure_state = plain ? 1 : arrow ? 3 : self_named ? 4 : 2;
+            if (!plain && !arrow && !self_named) return nullptr;
         }
         if (tpl.plain_closure_state == 3) return make_plain_arrow(ctx, tpl, env, ctx_is_borrowed, inlined_this);
+        if (tpl.plain_closure_state == 4) return make_self_named_closure(ctx, tpl, env, ctx_is_borrowed);
     }
     // (What instantiate_closure leaves to the general path: the private names a closure takes from its maker, and the
     // flag a function expression in a parameter default carries.)

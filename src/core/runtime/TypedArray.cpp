@@ -130,6 +130,7 @@ TypedArrayBase::TypedArrayBase(ArrayType type, size_t bytes_per_element, size_t 
     ArrayBuffer* ab = new ArrayBuffer(byte_length);
     if (Object* proto = current_realm().array_buffer_proto) ab->initialize_prototype(proto);
     buffer_ = std::shared_ptr<ArrayBuffer>(ab, [](ArrayBuffer*) {});
+    note_jit_data();
 }
 
 TypedArrayBase::TypedArrayBase(ArrayType type, size_t bytes_per_element, std::shared_ptr<ArrayBuffer> buffer)
@@ -149,6 +150,7 @@ TypedArrayBase::TypedArrayBase(ArrayType type, size_t bytes_per_element, std::sh
     length_ = buffer_byte_length / bytes_per_element_;
     // A whole-buffer view (no offset/length given) tracks a resizable buffer's size live, same as the offset+SIZE_MAX form below.
     is_length_tracking_ = buffer_->is_resizable();
+    note_jit_data();
 }
 
 TypedArrayBase::TypedArrayBase(ArrayType type, size_t bytes_per_element, std::shared_ptr<ArrayBuffer> buffer,
@@ -174,6 +176,7 @@ TypedArrayBase::TypedArrayBase(ArrayType type, size_t bytes_per_element, std::sh
     } else {
         length_ = length;
     }
+    note_jit_data();
 }
 
 uint8_t* TypedArrayBase::get_data_ptr() const {

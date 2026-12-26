@@ -127,6 +127,8 @@ class String {
         if (is_cons_) copy_link(o); else if (o.inline_flat_) new (&data_) std::string(o.data_); else new (&data_) std::string(std::move(o.data_));
     }
     static String* make_flat_parts(const char* a, size_t alen, const char* b, size_t blen, bool ascii = false);
+    // The same for n parts (a + b + c ... joined at once, with no cell for a + b).
+    static String* make_flat_parts_n(String* const* parts, size_t n, size_t total, bool ascii);
     static String* builder_append(String* a, String* b);
     void calculate_hash() const noexcept;
     // Charges the bytes this cell holds outside the cell heap to the
@@ -174,6 +176,9 @@ public:
     explicit String(InlineTag) noexcept {}   // data_ is laid over the cell's own bytes by make_flat_concat
     // The same with its flags given at once (one store of the flag word, no read of the new cell): `ascii` is 1 for text known to be ASCII.
     String(InlineTag, uint8_t ascii) noexcept : ascii_(ascii), inline_flat_(true) {}
+    // Short ASCII text held in the std::string's own buffer: no surrogate to join, nothing off the heap to count.
+    struct AsciiTag {};
+    String(AsciiTag, std::string_view sv) : data_(sv), ascii_(1) {}
     explicit String(const std::string& str);
     void gc_trace(class Visitor& v) const;
     explicit String(std::string&& str) noexcept;
@@ -218,6 +223,8 @@ public:
     // Whether this string points at other strings (rope, slice or inline-tail link).
     bool is_link() const noexcept { return is_cons_; }
     [[nodiscard]] const std::string& str()   const noexcept { if (is_cons_) ensure_flat(); return data_; }
+    // The bytes when the cell holds them flat already (null for a rope, a tail or a slice): str() without the copy it would make of those.
+    [[nodiscard]] const std::string* flat_bytes() const noexcept { return is_cons_ ? nullptr : &data_; }
     [[nodiscard]] const char*        c_str() const noexcept { return str().c_str(); }
     // A slice knows its byte count without materialising anything.
     [[nodiscard]] size_t             size()  const noexcept {
@@ -306,12 +313,25 @@ public:
 
     // O(1) when both sides are large; flattens lazily on first read
     static String* make_concat(String* a, String* b);
+    [[gnu::noinline]] static String* make_concat_general(String* a, String* b);
+    // a + b + c ...: small flat strings joined into one flat cell, with no cell made for a + b; otherwise make_concat from the left. The caller has checked the length.
+    static String* make_concat_n(String* const* parts, size_t n);
     // `s + number` (number_first: `number + s`): the join, with the number's text made in place (Value::number_to_chars) and no cell of its own when the
     // join is small enough to be flat.
     static String* concat_number(String* s, double number, bool number_first);
     // Where generated code finds what an indexed read of a flat single-byte string needs: the byte and bit of is_cons_, the byte, bits and
     // "single-byte" value of ascii_, and the std::string's pointer and size. False when the layout could not be told (the code then calls).
-    struct JitLayout { uint32_t cons_off, ascii_off, data_ptr_off, data_size_off; uint8_t cons_mask, ascii_mask, ascii_one; };
+    // Whether the bytes are this cell's own (not a rope link or a slice of another's).
+    [[nodiscard]] bool is_flat_cell() const noexcept { return !is_cons_; }
+    struct JitLayout {
+        uint32_t cons_off, ascii_off, data_ptr_off, data_size_off;
+        uint8_t cons_mask, ascii_mask, ascii_one;
+        // A slice (is_cons_ and is_slice_, not is_tail_, all three in the cons byte): its parent, and the byte range of it.
+        uint8_t slice_mask = 0, tail_mask = 0;
+        uint32_t slice_parent_off = 0, slice_offset_off = 0, slice_length_off = 0;
+        bool slices = false;
+        uint32_t u16len_off = 0;          // the cached UTF-16 length (UINT32_MAX: not counted yet)
+    };
     static bool jit_layout(JitLayout& out);
     // A flat cell holding the bytes of a then b, with the bytes in the cell's own allocation. A std::string that does
     // not fit its 15 bytes of local storage costs a second allocation, a second cache line to visit when the string is
@@ -325,6 +345,9 @@ public:
     // The same of bytes the caller knows to be ASCII: the cell starts out knowing it (its length in UTF-16 units is its size, with no scan).
     static String* make_flat_ascii(const char* bytes, size_t len) { return make_flat_parts(bytes, len, nullptr, 0, true); }
     static String* make_flat_string(std::string&& s);
+    // The same for text whose length in UTF-16 units the caller already counted (a replace that cut it out of a subject it had decoded): the cell starts
+    // out knowing it, so the first `.length` read does not walk the bytes. `ascii` when the caller knows every byte is below 0x80.
+    static String* make_flat_known(std::string&& s, size_t units, bool ascii);
     // A view of `parent`'s bytes [byte_offset, byte_offset + byte_len), or a
     // plain flat copy when the range is too short to be worth pinning the
     // parent. `parent` is flattened first, so the view always names real

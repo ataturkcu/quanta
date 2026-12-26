@@ -160,6 +160,21 @@ bool Parser::release_ok() const {
            (in_program_unit_ || options_.function_depth >= 1);
 }
 
+namespace {
+// QUANTA_LAZY_PARSE_MIN=n: a script of at least n bytes has its function bodies stepped over on their tokens the first
+// time it is parsed. Off unless asked for: on code_beautiful it saved no time and its process kept about 11 MB more
+// (locals that the names of a stepped-over closure force into the environment), and CodeLoad ran 4% fewer instructions.
+size_t lazy_parse_min_bytes() {
+    static const size_t min = [] {
+        const char* e = std::getenv("QUANTA_LAZY_PARSE_MIN");
+        if (!e || !*e) return SIZE_MAX;
+        const long v = std::atol(e);
+        return v <= 0 ? SIZE_MAX : static_cast<size_t>(v);
+    }();
+    return min;
+}
+}
+
 ExecutableRef<ScriptUnit> Parser::parse_program_unit(const ScriptCache* cache) {
     prof_phase::Scope phase_scope(prof_phase::kParse);
     // The unit has to exist before the parse so BuildScope can stamp literals
@@ -173,7 +188,16 @@ ExecutableRef<ScriptUnit> Parser::parse_program_unit(const ScriptCache* cache) {
         const int saved_lazy_depth = lazy_base_depth_;
         if (cache) {
             // Every body is on record: each is stepped over where it stands, whatever it nests.
-            for (const ScriptCache::Entry& e : cache->entries) unit->set_scope_info_at(e.open, e.info);
+            for (const ScriptCache::Entry& e : cache->entries) {
+                unit->set_scope_info_at(e.open, e.info);
+                if (e.info.approximate) unit->set_lazy_records(true);
+            }
+            lazy_inner_bodies_ = true;
+            lazy_base_depth_ = 0;
+        } else if (!detached_tokens_ && source_ && source_->size() >= lazy_parse_min_bytes()) {
+            // A large script's functions are not read until they are first called: each body is stepped over on its
+            // tokens, and what an enclosing function needs to know of it is made from them (preparse_body).
+            unit->set_lazy_records(true);
             lazy_inner_bodies_ = true;
             lazy_base_depth_ = 0;
         }
@@ -197,6 +221,8 @@ ExecutableRef<ScriptUnit> Parser::parse_program_unit(const ScriptCache* cache) {
 // unless everything needed to do it without looking is on record: where the
 // body closes, and what a reader of it would have had to work out.
 bool Parser::skip_recorded_body() {
+    const bool eager = eager_next_body_;
+    eager_next_body_ = false;
     if (!lazy_inner_bodies_) return false;
     if (options_.function_depth <= lazy_base_depth_) return false;
     if (current_token().get_type() != TokenType::LEFT_BRACE) return false;
@@ -204,6 +230,12 @@ bool Parser::skip_recorded_body() {
     if (!unit) return false;
     const uint32_t open = static_cast<uint32_t>(current_token().get_start().offset);
     const BodyScopeInfo* info = unit->scope_info_at(open);
+    if (!info && unit->lazy_records() && !detached_tokens_ && !eager) {
+        BodyScopeInfo made;
+        if (!preparse_body(made)) return false;
+        unit->set_scope_info_at(open, std::move(made));
+        info = unit->scope_info_at(open);
+    }
     if (!info || info->body_end <= open) return false;
     const size_t first = current_token_index_;
     // Once the parser has used every token lexed so far, the lexer is moved to the closing brace instead of reading the body to find it again.
@@ -219,6 +251,320 @@ bool Parser::skip_recorded_body() {
     last_body_strict_ = info->body_strict;
     static const uint32_t arguments_id = NamePool::intern("arguments");
     last_body_names_arguments_ = info->all_names.count(arguments_id) != 0;
+    // What the body names reaches the scopes round it as a parse of it would have made it (a record made from tokens
+    // says more than that, never less): the function's own scope folds it into its parent's when it closes.
+    if (!name_scopes_.empty()) {
+        NameScope& mine = name_scopes_.back();
+        for (uint32_t id : info->all_names) mine.all.insert(id);
+        mine.eval_in_nested = mine.eval_in_nested || info->eval_in_nested;
+        mine.class_expression = mine.class_expression || info->class_expression;
+    }
+    return true;
+}
+
+bool Parser::preparse_body(BodyScopeInfo& info) {
+    // The tokens from the `{` to the `}` that matches it, lexed on a stream of their own that lets go of them as it
+    // goes (the parse's own lexer then jumps over the body, as for a recorded one, and lexes none of it). The lexer
+    // tells a regular expression from a division by the token before it, and the one before the `{` is the `{` here
+    // as there, so the braces counted are the braces the parse would meet.
+    // (A sequence lexed in full already, as an eval's is, is read where it stands.)
+    if (!source_ || at_end()) return false;
+    std::optional<TokenSequence> own;
+    size_t base = 0;
+    if (tokens_.size() == SIZE_MAX) {
+        Lexer::LexerOptions opts;
+        opts.strict_mode = options_.strict_mode;
+        own.emplace(Lexer::stream_range(source_, current_token().get_start(), source_->size(), opts));
+    } else {
+        base = current_token_index_;
+    }
+    TokenSequence& toks = own ? *own : tokens_;
+    auto significant = [&](size_t i) {
+        for (;; i++) {
+            const TokenType t = toks[i].get_type();
+            if (t != TokenType::NEWLINE && t != TokenType::WHITESPACE && t != TokenType::COMMENT) return i;
+        }
+    };
+    if (toks[base].get_type() != TokenType::LEFT_BRACE) return false;
+    // The directive prologue: string statements at the head of the body, one of which may be "use strict". Anything
+    // this cannot read for certain (a string that goes on into an expression) leaves the body to the parse.
+    bool strict = false;
+    {
+        size_t i = significant(base + 1);
+        while (toks[i].get_type() == TokenType::STRING) {
+            const Token& st = toks[i];
+            const bool is_use_strict = toks.text_of(st) == "use strict" && !st.string_has_escapes();
+            size_t j = i + 1;
+            bool newline = false;
+            for (;; j++) {
+                const TokenType t = toks[j].get_type();
+                if (t == TokenType::NEWLINE) { newline = true; continue; }
+                if (t == TokenType::WHITESPACE || t == TokenType::COMMENT) continue;
+                break;
+            }
+            const TokenType after = toks[j].get_type();
+            const bool ends = after == TokenType::SEMICOLON || after == TokenType::RIGHT_BRACE ||
+                              (newline && (after == TokenType::STRING || after == TokenType::IDENTIFIER || after == TokenType::VAR ||
+                                           after == TokenType::LET || after == TokenType::CONST || after == TokenType::FUNCTION ||
+                                           after == TokenType::RETURN || after == TokenType::IF || after == TokenType::FOR ||
+                                           after == TokenType::WHILE || after == TokenType::THIS || after == TokenType::LEFT_BRACE));
+            if (!ends) return false;
+            if (is_use_strict) { strict = true; break; }
+            if (st.string_has_legacy_octal()) return false;
+            i = after == TokenType::SEMICOLON ? significant(j + 1) : j;
+        }
+    }
+    // Names are gathered scope by scope, the way a parse folds them (NameScope::fold_into): each function met inside
+    // the body (a `function`, a method, an arrow with a braced body) gets a scope of its own, holding what it names
+    // and what it declares itself (its simple parameters, its `var`s, the `let`s, `const`s and functions directly in
+    // its body), and gives its parent only what it names and does not declare. A name this cannot place stays named:
+    // the record may say more than a parse would, never less.
+    struct TScope { IdSet used, declared; };
+    struct PGroup { TokenType owner, owner2; std::vector<std::pair<uint32_t, bool>> ids; };   // (name, in a parameter's place); the two tokens before the `(`
+    std::vector<TScope> scopes;
+    std::vector<char> braces;            // 'F': opened a scope; 'O': an object literal or a class body (where `name(...) {` is a method); 'B': a block
+    bool class_pending = false;          // a `class` whose body has not opened yet
+    std::vector<size_t> paren_base;      // per open brace: where its parenthesized groups start in `parens`
+    std::vector<PGroup> parens;
+    bool saw_eval = false, saw_super = false, saw_class = false, saw_with = false;
+    static const uint32_t eval_id = NamePool::intern("eval");
+    static const uint32_t super_id = NamePool::intern("super");
+    static const uint32_t this_id = NamePool::intern("this");
+    static const uint32_t new_target_id = NamePool::intern("new.target");
+    auto next_sig = [&](size_t i) {
+        for (i++;; i++) {
+            const TokenType t = toks[i].get_type();
+            if (t != TokenType::NEWLINE && t != TokenType::WHITESPACE && t != TokenType::COMMENT) return i;
+        }
+    };
+    // Where a name read now goes: the innermost open parenthesized group of this brace, or the scope.
+    auto note = [&](uint32_t id, bool param_place) {
+        if (parens.size() > paren_base.back()) parens.back().ids.push_back({id, param_place});
+        else scopes.back().used.insert(id);
+    };
+    auto flush_group = [&](PGroup& g) {
+        for (auto& [id, place] : g.ids) note(id, false);
+    };
+    // A group just closed, waiting to see whether a body follows it (then its names are that function's parameters).
+    PGroup closed_group;
+    bool have_closed_group = false;
+    uint32_t arrow_param = 0;            // `x => {`: the one parameter
+    bool have_arrow_param = false;
+    auto block_owner = [](TokenType t) {
+        return t == TokenType::IF || t == TokenType::FOR || t == TokenType::WHILE || t == TokenType::SWITCH ||
+               t == TokenType::CATCH || t == TokenType::WITH;
+    };
+    auto innermost_is_scope_brace = [&]() { return !braces.empty() && braces.back() == 'F'; };
+    TokenType prev = TokenType::EOF_TOKEN, prev2 = TokenType::EOF_TOKEN;
+    size_t prev_i = base;
+    bool newline_before = false;
+    size_t i = base;
+    for (;; i++) {
+        if (own && (i & 1023) == 0) toks.advance_cursor(i);
+        const Token& t = toks[i];
+        const TokenType ty = t.get_type();
+        if (ty == TokenType::NEWLINE) { newline_before = true; continue; }
+        if (ty == TokenType::WHITESPACE || ty == TokenType::COMMENT) continue;
+        // A group that closed is settled by what follows it.
+        if (have_closed_group && ty != TokenType::LEFT_BRACE && ty != TokenType::ARROW) {
+            flush_group(closed_group);
+            have_closed_group = false;
+        }
+        if (have_arrow_param && ty != TokenType::LEFT_BRACE) {
+            note(arrow_param, false);
+            have_arrow_param = false;
+        }
+        switch (ty) {
+            case TokenType::EOF_TOKEN: case TokenType::INVALID:
+            case TokenType::JSX_ELEMENT_START: case TokenType::JSX_ELEMENT_END: case TokenType::JSX_SELF_CLOSE: case TokenType::JSX_TEXT:
+                return false;
+            case TokenType::LEFT_BRACE: {
+                bool fn = i == base;
+                std::vector<std::pair<uint32_t, bool>> params;
+                // A parameter list's group: after `function` or `function name` or `function* name`, before `=>`, or a method's in an
+                // object literal or a class body. (`f(x) {` anywhere else is a call and a block.)
+                const bool in_members = !braces.empty() && braces.back() == 'O';
+                const bool fn_group = have_closed_group && !block_owner(closed_group.owner) &&
+                                      ((prev == TokenType::ARROW) ||
+                                       (prev == TokenType::RIGHT_PAREN && (closed_group.owner == TokenType::FUNCTION || closed_group.owner2 == TokenType::FUNCTION ||
+                                                                          closed_group.owner2 == TokenType::MULTIPLY || in_members)));
+                if (!fn && fn_group) {
+                    fn = true;
+                    params = std::move(closed_group.ids);
+                    have_closed_group = false;
+                } else if (have_closed_group) {
+                    flush_group(closed_group);
+                    have_closed_group = false;
+                }
+                if (!fn && have_arrow_param && prev == TokenType::ARROW) {
+                    fn = true;
+                    params.push_back({arrow_param, true});
+                    have_arrow_param = false;
+                }
+                char kind = fn ? 'F' : 'B';
+                // (A `{` after `:` is an object only as a property's value; after a label or a `case` it is a block. After a
+                // `return` that a line ends, a block too. A block taken for an object would hide a call's name below.)
+                const bool colon_value = prev == TokenType::COLON && !braces.empty() && braces.back() == 'O' && parens.size() <= paren_base.back();
+                const bool return_value = prev == TokenType::RETURN && !newline_before;
+                if (!fn && (class_pending || prev == TokenType::ASSIGN || prev == TokenType::LEFT_PAREN || prev == TokenType::COMMA ||
+                            colon_value || prev == TokenType::LEFT_BRACKET || return_value || prev == TokenType::QUESTION ||
+                            prev == TokenType::LOGICAL_AND || prev == TokenType::LOGICAL_OR || prev == TokenType::NULLISH_COALESCING ||
+                            prev == TokenType::ELLIPSIS || prev == TokenType::PLUS_ASSIGN || prev == TokenType::LOGICAL_NOT))
+                    kind = 'O';
+                class_pending = false;
+                braces.push_back(kind);
+                paren_base.push_back(parens.size());
+                if (fn) {
+                    scopes.emplace_back();
+                    for (auto& [id, place] : params) {
+                        if (place) scopes.back().declared.insert(id);
+                        scopes.back().used.insert(id);
+                    }
+                }
+                break;
+            }
+            case TokenType::RIGHT_BRACE: {
+                if (braces.empty()) return false;
+                const char kind = braces.back();
+                braces.pop_back();
+                parens.resize(paren_base.back());
+                paren_base.pop_back();
+                if (kind == 'F') {
+                    if (braces.empty()) goto closed;
+                    TScope inner = std::move(scopes.back());
+                    scopes.pop_back();
+                    for (uint32_t id : inner.used) if (!inner.declared.count(id)) note(id, false);
+                }
+                break;
+            }
+            case TokenType::LEFT_PAREN:
+                parens.push_back(PGroup{prev, prev2, {}});
+                break;
+            case TokenType::RIGHT_PAREN:
+                if (parens.size() <= paren_base.back()) return false;
+                closed_group = std::move(parens.back());
+                parens.pop_back();
+                have_closed_group = true;
+                break;
+            case TokenType::TARGET:
+                // `new.target`
+                if (prev == TokenType::DOT && prev2 == TokenType::NEW) { note(new_target_id, false); break; }
+                [[fallthrough]];
+            case TokenType::IDENTIFIER: case TokenType::UNDEFINED: case TokenType::LET: case TokenType::YIELD: case TokenType::ASYNC:
+            case TokenType::AWAIT: case TokenType::FROM: case TokenType::OF: case TokenType::STATIC: {
+                // (a name read after `.` is a property's, not a binding's)
+                if (prev == TokenType::DOT || prev == TokenType::OPTIONAL_CHAINING || prev == TokenType::HASH) break;
+                // `let` or `const` starting a declaration is not a name here.
+                if (ty == TokenType::LET) {
+                    const TokenType n = toks[next_sig(i)].get_type();
+                    if (n == TokenType::IDENTIFIER || n == TokenType::LEFT_BRACKET || n == TokenType::LEFT_BRACE) break;
+                }
+                // A key or a member's name in an object literal or a class body (`a: ...`, `m(...) {`, `x = ...;` in a
+                // class) is not a name read: the place it stands in says so. (A shorthand `{ a }` is read, and stays.)
+                if (!braces.empty() && braces.back() == 'O' && parens.size() <= paren_base.back() &&
+                    (prev == TokenType::LEFT_BRACE || prev == TokenType::COMMA || prev == TokenType::SEMICOLON || prev == TokenType::RIGHT_BRACE ||
+                     prev == TokenType::STATIC || prev == TokenType::ASYNC || prev == TokenType::MULTIPLY ||
+                     (prev == TokenType::IDENTIFIER && (toks.text_of(toks[prev_i]) == "get" || toks.text_of(toks[prev_i]) == "set")))) {
+                    const TokenType n = toks[next_sig(i)].get_type();
+                    if (n == TokenType::COLON || n == TokenType::LEFT_PAREN) break;
+                }
+                const uint32_t id = NamePool::intern(toks.text_of(t));
+                if (id == eval_id) saw_eval = true;
+                // `x => {`: a parameter of the function the brace opens.
+                if (toks[next_sig(i)].get_type() == TokenType::ARROW && parens.size() <= paren_base.back()) {
+                    arrow_param = id;
+                    have_arrow_param = true;
+                    break;
+                }
+                const bool param_place = prev == TokenType::LEFT_PAREN || prev == TokenType::COMMA || prev == TokenType::ELLIPSIS;
+                note(id, param_place);
+                // What the innermost function declares for all of itself (a `var` in a for head too).
+                if (prev == TokenType::VAR) scopes.back().declared.insert(id);
+                if (parens.size() <= paren_base.back()) {
+                    if ((prev == TokenType::LET || prev == TokenType::CONST) && innermost_is_scope_brace()) scopes.back().declared.insert(id);
+                    else if (prev == TokenType::FUNCTION && innermost_is_scope_brace() &&
+                             (prev2 == TokenType::LEFT_BRACE || prev2 == TokenType::SEMICOLON || prev2 == TokenType::RIGHT_BRACE))
+                        scopes.back().declared.insert(id);
+                }
+                break;
+            }
+            case TokenType::THIS:
+                note(this_id, false);
+                break;
+            case TokenType::TEMPLATE_LITERAL: case TokenType::TEMPLATE_START: case TokenType::TEMPLATE_MIDDLE: case TokenType::TEMPLATE_END: {
+                // A template is one token here, its substitutions with it: every word written inside a `${ }` is taken
+                // for a name read (more than a parse would find, never less).
+                const std::string_view text = toks.text_of(t);
+                for (size_t p = 0; p + 1 < text.size(); p++) {
+                    if (text[p] == '\\') { p++; continue; }
+                    if (text[p] != '$' || text[p + 1] != '{') continue;
+                    int d = 0;
+                    size_t q = p + 1;
+                    for (; q < text.size(); q++) {
+                        const char c = text[q];
+                        if (c == '{') d++;
+                        else if (c == '}' && --d == 0) break;
+                        else if (std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '$') {
+                            size_t e = q + 1;
+                            while (e < text.size() && (std::isalnum(static_cast<unsigned char>(text[e])) || text[e] == '_' || text[e] == '$')) e++;
+                            const std::string_view w = text.substr(q, e - q);
+                            if (q == 0 || text[q - 1] != '.') {
+                                const uint32_t id = NamePool::intern(w);
+                                note(id, false);
+                                if (id == eval_id) saw_eval = true;
+                                if (w == "super") saw_super = true;
+                                if (w == "class") saw_class = true;
+                                if (w == "with") saw_with = true;
+                            }
+                            q = e - 1;
+                        } else if (static_cast<unsigned char>(c) >= 0x80) {
+                            return false;      // (a name spelled outside ASCII: left to the parse)
+                        }
+                    }
+                    p = q;
+                }
+                break;
+            }
+            case TokenType::SUPER:
+                saw_super = true;
+                note(super_id, false);
+                break;
+            case TokenType::CLASS:
+                saw_class = true;
+                class_pending = true;
+                break;
+            case TokenType::WITH:
+                saw_with = true;
+                break;
+            default:
+                break;
+        }
+        prev2 = prev;
+        prev = ty;
+        prev_i = i;
+        newline_before = false;
+    }
+closed:
+    info.body_end = static_cast<uint32_t>(toks[i].get_start().offset) + 1;
+    info.body_strict = strict;
+    // One set of names answers all three questions (captured, all_names, free_names): see BodyScopeInfo::approximate.
+    {
+        IdSet names;
+        for (uint32_t id : scopes.back().used) if (!scopes.back().declared.count(id)) names.insert(id);
+        info.all_names = FrozenIds(names);
+    }
+    info.free_valid = true;
+    info.free_unknown = saw_with || saw_eval;
+    info.free_saw_eval = saw_eval;
+    info.free_saw_class = saw_class;
+    info.method_super_valid = false;
+    info.method_references_super = true;
+    info.eval_anywhere = saw_eval;
+    info.super_anywhere = saw_super;
+    info.eval_in_nested = saw_eval;
+    info.class_expression = saw_class;
+    info.captures_outer = true;
+    info.approximate = true;
     return true;
 }
 
@@ -313,7 +659,40 @@ std::unique_ptr<ASTNode> Parser::parse_body_at(size_t tok_index, bool strict,
     options_.in_class_method = true;
     options_.in_constructor = true;
     options_.class_has_heritage = true;
+    // A body whose record was made from its tokens (BodyScopeInfo::approximate) has it made again from what this parse
+    // reads: the names the functions inside it reach for, which decide what of its own has to live in the environment.
+    // (Not in a unit other threads may be reading the records of.)
+    ScriptUnit* rebuild_unit = nullptr;
+    uint32_t rebuild_open = 0;
+    if (ScriptUnit* unit = ScriptUnit::building(); unit && !unit->shared() && !detached_tokens_) {
+        rebuild_open = static_cast<uint32_t>(current_token().get_start().offset);
+        static const bool rebuild_on = [] { const char* e = std::getenv("QUANTA_LAZY_REBUILD"); return !e || e[0] != '0'; }();
+        if (const BodyScopeInfo* old = unit->scope_info_at(rebuild_open); old && old->approximate && rebuild_on) {
+            rebuild_unit = unit;
+            name_scopes_.emplace_back();
+            name_scopes_.back().is_function = true;
+        }
+    }
     auto body = parse_block_statement(true);
+    if (rebuild_unit) {
+        NameScope mine = std::move(name_scopes_.back());
+        name_scopes_.pop_back();
+        const BodyScopeInfo* old = rebuild_unit->scope_info_at(rebuild_open);
+        if (body && old && old->approximate) {
+            BodyScopeInfo info = *old;
+            // (free_names keeps what the tokens said, which is more than the parse would have said and never less: what
+            // this body reads from outside was settled before its first call, by the functions round it.)
+            info.free_names = old->all_names;
+            info.captured = FrozenIds(mine.captured);
+            info.all_names = FrozenIds(mine.all);
+            info.eval_anywhere = mine.all.count(NamePool::intern("eval")) != 0;
+            info.super_anywhere = mine.all.count(NamePool::intern("super")) != 0;
+            info.eval_in_nested = mine.eval_in_nested;
+            info.class_expression = mine.class_expression;
+            info.approximate = false;
+            rebuild_unit->set_scope_info_at(rebuild_open, std::move(info));
+        }
+    }
     options_.class_has_heritage = saved_class_has_heritage;
     options_.in_constructor = saved_in_constructor;
     options_.in_class_method = saved_in_class_method;
@@ -8758,6 +9137,13 @@ std::unique_ptr<ASTNode> Parser::parse_function_expression() {
         kSubtreeSuspend | kSubtreeWith | kSubtreeArguments | kSubtreeLexicalDecl));
     FunctionNames fn_names(*this);
     Position start = get_current_position();
+    // `(function () { ... })()`, `!function () { ... }()`: called as soon as it is made, so read now (see eager_next_body_).
+    for (size_t k = current_token_index_; k-- > 0;) {
+        const TokenType t = tokens_[k].get_type();
+        if (t == TokenType::NEWLINE || t == TokenType::WHITESPACE || t == TokenType::COMMENT) continue;
+        eager_next_body_ = t == TokenType::LEFT_PAREN || t == TokenType::LOGICAL_NOT;
+        break;
+    }
 
     if (!consume(TokenType::FUNCTION)) {
         add_error("Expected 'function'");

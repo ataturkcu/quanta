@@ -15,6 +15,7 @@
 #include <mimalloc.h>
 #include <atomic>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #ifdef __GLIBC__
 #include <malloc.h>
@@ -161,6 +162,9 @@ constexpr size_t kGcBudgetFloor = 24 * 1024 * 1024;
 constexpr size_t kGcBudgetCap = 24 * 1024 * 1024;
 constexpr size_t kLiveShareDivisor = 8;
 thread_local size_t g_gc_budget = kGcBudgetFloor;
+constexpr size_t kMinorTarget = 100000;
+constexpr size_t kMinorBudgetMin = 8 * 1024 * 1024;
+thread_local size_t g_minor_cap = kGcBudgetCap;      // (Heap::note_minor_marked)
 
 size_t gc_budget() { return g_gc_budget; }
 
@@ -211,7 +215,28 @@ void Heap::retune_budget(size_t live_bytes, size_t root_scan_bytes) {
     if (want < root_scan_bytes) want = root_scan_bytes;
     if (want < floor) want = floor;
     if (want > cap) want = cap;
+    if (want > g_minor_cap) want = g_minor_cap;
     g_gc_budget = want;
+}
+
+// A minor's pause is marking what is young and still alive. A program that keeps most of what it makes (a growing tree: Splay) marked 300 thousand cells
+// in each minor at 24 MB, eight milliseconds of pause every time, and marks the same cells in all whether they come in one minor or in three: for such a
+// program the next minor comes after as much as makes about kMinorTarget of them, not before kMinorBudgetMin. A program whose young cells mostly die
+// (EarleyBoyer marks 20 thousand a minor, code_beautiful 74 thousand) is never near it and keeps the full budget, whose fixed cost per minor (the
+// roots) it would otherwise pay more often. QUANTA_GC_MINOR_TARGET=n sets the target, 0 turns this off.
+void Heap::note_minor_marked(size_t marked_cells) {
+    static const size_t target = [] {
+        if (const char* e = std::getenv("QUANTA_GC_MINOR_TARGET")) return static_cast<size_t>(std::atoll(e));
+        return kMinorTarget;
+    }();
+    if (target == 0) return;
+    const size_t budget = g_gc_budget ? g_gc_budget : kGcBudgetFloor;
+    // (the rate is per byte of the budget this minor ran after; a high rate asks for a shorter budget, a low one gives the full one back)
+    const double per_byte = static_cast<double>(marked_cells) / static_cast<double>(budget);
+    size_t next = per_byte > 0 ? static_cast<size_t>(static_cast<double>(target) / per_byte) : kGcBudgetCap;
+    if (next < kMinorBudgetMin) next = kMinorBudgetMin;
+    if (next > kGcBudgetCap) next = kGcBudgetCap;
+    g_minor_cap = next;
 }
 
 void Heap::note_bytes_since_major(size_t bytes) { bytes_since_major_ += bytes; }
@@ -337,30 +362,65 @@ bool Heap::survives_sweep(const void* cell) {
     return true;
 }
 
-void* Heap::allocate_in_lane(size_t size, CellKind kind, HeapSegment segment, bool pure) {
+namespace {
+// What a cell of this kind counts for against the budget. An environment is a scope's worth of bindings that nearly always dies young, and a minor frees it for the
+// price of a bit in a bitmap: charged in full it would make collections come several times as often as for the same program with the scopes left to their owners.
+inline size_t charged_bytes(CellKind kind, size_t bytes) { return kind == CellKind::Environment ? (bytes + 3) / 4 : bytes; }
+}
+
+// Everything but a bump in the open buffer: a large cell, the next run of the buffer's block, a new buffer. Out of line, so that the bump saves no registers.
+[[gnu::noinline]] void* Heap::allocate_in_lane_slow(size_t size, CellKind kind, HeapSegment segment, bool pure) {
     if (size == 0) size = 1;
     size_t cls = size_class_index(size);
     if (cls == kNumSizeClasses) {
         account_bytes(size);
         return allocate_large(size, kind);
     }
-    size_t k = static_cast<size_t>(kind);
     const size_t lane = cls + (pure ? kNumSizeClasses : 0);
-    Lab& l = labs_[k][lane];
-    const uintptr_t top = reinterpret_cast<uintptr_t>(l.top);
-    if (top + kSizeClasses[cls] <= reinterpret_cast<uintptr_t>(l.limit)) {
-        l.top = reinterpret_cast<char*>(top + kSizeClasses[cls]);
-        // The cells after this one are the next ones handed out: their lines are asked for now, so the stores that fill them do not wait on memory.
-        __builtin_prefetch(reinterpret_cast<char*>(top) + 256, 1, 3);
-        return reinterpret_cast<void*>(top);
-    }
+    Lab& l = labs_[static_cast<size_t>(kind)][lane];
+    if (void* p = lab_step(l, kind, cls)) return p;
     return refill_lab(kind, segment, cls, lane, pure);
 }
 
-namespace {
-// What a cell of this kind counts for against the budget. An environment is a scope's worth of bindings that nearly always dies young, and a minor frees it for the
-// price of a bit in a bitmap: charged in full it would make collections come several times as often as for the same program with the scopes left to their owners.
-inline size_t charged_bytes(CellKind kind, size_t bytes) { return kind == CellKind::Environment ? (bytes + 3) / 4 : bytes; }
+void* Heap::allocate_in_lane(size_t size, CellKind kind, HeapSegment segment, bool pure) {
+    if (size == 0) size = 1;
+    if (__builtin_expect(size <= kSizeClasses[kNumSizeClasses - 1], 1)) {
+        const size_t cls = size_class_index(size);
+        const size_t lane = cls + (pure ? kNumSizeClasses : 0);
+        Lab& l = labs_[static_cast<size_t>(kind)][lane];
+        const uintptr_t top = reinterpret_cast<uintptr_t>(l.top);
+        if (top + kSizeClasses[cls] <= reinterpret_cast<uintptr_t>(l.limit)) {
+            l.top = reinterpret_cast<char*>(top + kSizeClasses[cls]);
+            // The cells after this one are the next ones handed out: their lines are asked for now, so the stores that fill them do not wait on memory.
+            __builtin_prefetch(reinterpret_cast<char*>(top) + 256, 1, 3);
+            return reinterpret_cast<void*>(top);
+        }
+    }
+    return allocate_in_lane_slow(size, kind, segment, pure);
+}
+
+// A run used up in a block whose free slots are scattered (what a minor leaves where young cells alternate with ones that died): the next run is taken from the
+// same bitmap word, after this one, while the budget has room for it, without closing the buffer (refill_lab's work). The block is on the dirty list already (it
+// was put there when the run was carved, and only a collection, which closes every buffer, empties that list). Null when there is no such run: refill_lab then.
+// Out of line and small, so the common case in allocate_in_lane saves nothing for it. QUANTA_LAB_STEP=0 turns it off.
+[[gnu::noinline]] void* Heap::lab_step(Lab& l, CellKind kind, size_t cls) {
+    static const bool on = [] { const char* e = std::getenv("QUANTA_LAB_STEP"); return !e || std::atoi(e) != 0; }();
+    HeapBlock* b = l.block;
+    if (!on || !b || l.top != l.limit || l.end_idx <= l.start_idx) return nullptr;
+    const size_t cs = kSizeClasses[cls];
+    const size_t charge = charged_bytes(kind, cs) ? charged_bytes(kind, cs) : 1;
+    const size_t used = charged_bytes(kind, (l.end_idx - l.start_idx) * cs);
+    // (room for the run just used, charged now, and for a whole word's worth after it: otherwise refill_lab holds the next run to the budget)
+    if (g_bytes_since_gc + used + 64 * charge >= gc_budget()) return nullptr;
+    uint32_t ns, ne;
+    if (!b->commit_and_next(l.start_idx, l.end_idx, HeapBlock::kMaxSlots, ns, ne)) return nullptr;
+    g_bytes_since_gc += used;
+    l.start = b->cell_at(ns);
+    l.limit = b->cell_at(ne);
+    l.top = l.start + cs;
+    l.start_idx = ns;
+    l.end_idx = ne;
+    return l.start;
 }
 
 // The cells handed out of the buffer made allocated in its block, and charged: the buffer is empty again.
@@ -453,6 +513,7 @@ void Heap::close_lab_of(HeapBlock* block) {
     l.start = block->cell_at(s);
     l.limit = block->cell_at(e);
     l.top = l.start + cs;
+    l.start_idx = s; l.end_idx = e;
     __builtin_prefetch(l.start + 256, 1, 3);
     return l.start;
 }
@@ -719,6 +780,31 @@ void Heap::clear_remembered(const ProbeResult& p) {
     HeapBlock::from_cell(p.cell)->clear_remembered(p.cell);
 }
 
+// What one thread of collect_dead_cells_parallel hands over: the chains of kept blocks it linked lane by lane (in address order), the blocks of those with room,
+// the empty ones, and the blocks it left for the rebuild.
+constexpr size_t kParallelSweepMinBlocks = 512;
+
+struct Heap::ParSweep {
+    struct Part {
+        struct Chain { HeapBlock* head = nullptr; HeapBlock* tail = nullptr; };
+        Chain chain[kNumCellKinds][kLanes];
+        std::vector<HeapBlock*> partial[kNumCellKinds][kLanes];
+        std::vector<HeapBlock*> empty;
+        std::vector<HeapBlock*> deferred;
+        std::vector<DeadCell> dead;
+        std::vector<HeapBlock*> pure;
+        size_t live = 0;
+        size_t freed = 0;
+        void reset() {
+            for (size_t k = 0; k < kNumCellKinds; k++) for (size_t c = 0; c < kLanes; c++) { chain[k][c] = Chain{}; partial[k][c].clear(); }
+            empty.clear(); deferred.clear(); dead.clear(); pure.clear();
+            live = 0; freed = 0;
+        }
+    };
+    std::vector<std::unique_ptr<Part>> parts;
+    int used = 0;
+};
+
 size_t Heap::rebuild_allocation_candidates() {
     // Only the active heap's, matching what the pacing used to ask stats()
     // for -- stats() is a member, and the collector called it on that heap.
@@ -726,6 +812,59 @@ size_t Heap::rebuild_allocation_candidates() {
     size_t live_bytes = 0;
     for (Heap* heap : thread_heaps()) {
         size_t heap_block_live = 0;
+        if (heap->par_sweep_ && heap->par_sweep_->used > 0) {
+            // collect_dead_cells_parallel has done this for every block it could finish; what is left is to join its chains, take its lists, give back its empty
+            // blocks, and do the same for the blocks it left (they had destructors to run first).
+            ParSweep& ps = *heap->par_sweep_;
+            static thread_local HeapBlock* head[kNumCellKinds][kLanes];
+            static thread_local HeapBlock* tail[kNumCellKinds][kLanes];
+            for (size_t k = 0; k < kNumCellKinds; k++) {
+                for (size_t c = 0; c < kLanes; c++) {
+                    head[k][c] = tail[k][c] = nullptr;
+                    auto& partial = heap->partial_blocks_[k][c];
+                    partial.clear();
+                    for (int i = 0; i < ps.used; i++) {
+                        ParSweep::Part& part = *ps.parts[static_cast<size_t>(i)];
+                        const ParSweep::Part::Chain& ch = part.chain[k][c];
+                        if (ch.head) {
+                            if (tail[k][c]) tail[k][c]->set_next(ch.head);
+                            else head[k][c] = ch.head;
+                            tail[k][c] = ch.tail;
+                        }
+                        partial.insert(partial.end(), part.partial[k][c].begin(), part.partial[k][c].end());
+                    }
+                }
+            }
+            for (int i = 0; i < ps.used; i++) {
+                ParSweep::Part& part = *ps.parts[static_cast<size_t>(i)];
+                heap_block_live += part.live;
+                for (HeapBlock* b : part.deferred) {
+                    b->clear_impure_if_empty();
+                    const size_t k = static_cast<size_t>(b->cell_kind());
+                    const size_t lane = size_class_index(b->cell_size()) + (b->pure_origin() ? kNumSizeClasses : 0);
+                    const bool active = b == heap->active_block_[k][lane];
+                    if (!active && b->is_empty()) { part.empty.push_back(b); continue; }
+                    if (!active && !b->is_full()) heap->partial_blocks_[k][lane].push_back(b);
+                    heap_block_live += static_cast<size_t>(b->live_count()) * b->cell_size();
+                    b->set_accounted_live(b->live_count());
+                    if (tail[k][lane]) tail[k][lane]->set_next(b);
+                    else head[k][lane] = b;
+                    tail[k][lane] = b;
+                }
+                for (HeapBlock* b : part.empty) {
+                    heap->block_count_--;
+                    heap->block_allocator_.release_block_region(b);
+                }
+                part.reset();
+            }
+            for (size_t k = 0; k < kNumCellKinds; k++) {
+                for (size_t c = 0; c < kLanes; c++) {
+                    if (tail[k][c]) tail[k][c]->set_next(nullptr);
+                    heap->all_blocks_[k][c] = head[k][c];
+                }
+            }
+            ps.used = 0;
+        } else
         for (size_t k = 0; k < kNumCellKinds; k++) {
             for (size_t c = 0; c < kLanes; c++) {
                 auto& partial = heap->partial_blocks_[k][c];
@@ -867,6 +1006,33 @@ void Heap::clear_all_marks() {
     }
 }
 
+void Heap::clear_all_marks_parallel(const ParallelRunner& run) {
+    for (Heap* heap : thread_heaps()) {
+        const size_t chunks = heap->block_allocator_.chunk_count();
+        const ParallelTask task = [&](int id, int n) {
+            const size_t from = chunks * static_cast<size_t>(id) / static_cast<size_t>(n);
+            const size_t to = chunks * static_cast<size_t>(id + 1) / static_cast<size_t>(n);
+            for (size_t ci = from; ci < to; ci++) {
+                char* base = heap->block_allocator_.chunk_base(ci);
+                const auto& used = heap->block_allocator_.used_bits(ci);
+                for (size_t w = 0; w < BlockAllocator::kUsedWords; w++) {
+                    uint64_t bits = used[w];
+                    while (bits) {
+                        const size_t r = w * 64 + static_cast<size_t>(__builtin_ctzll(bits));
+                        bits &= bits - 1;
+                        if (bits) __builtin_prefetch(base + (w * 64 + static_cast<size_t>(__builtin_ctzll(bits))) * HeapBlock::kBlockSize, 1, 3);
+                        reinterpret_cast<HeapBlock*>(base + r * HeapBlock::kBlockSize)->clear_marks();
+                    }
+                }
+            }
+        };
+        // (a small heap is swept on this thread: waking the helpers costs more than its blocks)
+        if (heap->block_count_ >= kParallelSweepMinBlocks) run(task);
+        else task(0, 1);
+        for (LargeCell* lc = heap->large_cells_; lc; lc = lc->next) lc->marked = false;
+    }
+}
+
 void Heap::for_each_cell(const std::function<void(void*, CellKind, bool)>& fn) {
     for (Heap* heap : thread_heaps()) {
         for (size_t k = 0; k < kNumCellKinds; k++) {
@@ -883,11 +1049,17 @@ void Heap::for_each_cell(const std::function<void(void*, CellKind, bool)>& fn) {
     }
 }
 
-void Heap::collect_dead_cells(std::vector<DeadCell>& out, std::vector<HeapBlock*>& pure_blocks, bool minor_only) {
+void Heap::collect_dead_cells(std::vector<DeadCell>& out, std::vector<HeapBlock*>& pure_blocks, bool minor_only, size_t* freed_now) {
     for (Heap* heap : thread_heaps()) {
-        auto sweep_block = [&out, &pure_blocks](HeapBlock* b) {
+        auto sweep_block = [&out, &pure_blocks, freed_now](HeapBlock* b) {
             // A block of pure cells is freed by its bitmaps after the destructors have run: not one of its cells is read.
             // Only what went impure has a destructor to run; every other dead cell is freed with the rest by bitmap.
+            // (One with nothing to destroy is freed now: what runs before the destructors asks a cell's mark, which this leaves as it is, and nothing is allocated
+            // until the sweep is over.)
+            if (freed_now && b->fast_sweepable() && !b->has_impure_cells()) {
+                *freed_now += b->free_dead_bits();
+                return;
+            }
             if (b->fast_sweepable()) {
                 pure_blocks.push_back(b);
                 if (b->has_impure_cells()) {
@@ -914,6 +1086,79 @@ void Heap::collect_dead_cells(std::vector<DeadCell>& out, std::vector<HeapBlock*
             if (!lc->marked) {
                 out.push_back({reinterpret_cast<char*>(lc) + kLargeHeaderSize, lc->kind, true});
             }
+        }
+    }
+}
+
+void Heap::collect_dead_cells_parallel(std::vector<DeadCell>& out, std::vector<HeapBlock*>& pure_blocks, size_t& freed_now, const ParallelRunner& run) {
+    for (Heap* heap : thread_heaps()) {
+        if (!heap->par_sweep_) heap->par_sweep_ = new ParSweep();
+        ParSweep& ps = *heap->par_sweep_;
+        const size_t chunks = heap->block_allocator_.chunk_count();
+        // (one part for each thread a runner can have: the collector's and at most 15 helpers)
+        while (ps.parts.size() < 16) ps.parts.push_back(std::make_unique<ParSweep::Part>());
+        ps.used = 0;
+        const ParallelTask task = [&](int id, int n) {
+            if (id == 0) ps.used = n;
+            ParSweep::Part& part = *ps.parts[static_cast<size_t>(id)];
+            part.reset();
+            const size_t from = chunks * static_cast<size_t>(id) / static_cast<size_t>(n);
+            const size_t to = chunks * static_cast<size_t>(id + 1) / static_cast<size_t>(n);
+            for (size_t ci = from; ci < to; ci++) {
+                char* base = heap->block_allocator_.chunk_base(ci);
+                const auto& used = heap->block_allocator_.used_bits(ci);
+                for (size_t w = 0; w < BlockAllocator::kUsedWords; w++) {
+                    uint64_t bits = used[w];
+                    while (bits) {
+                        const size_t r = w * 64 + static_cast<size_t>(__builtin_ctzll(bits));
+                        bits &= bits - 1;
+                        // The next block's header is fetched while this one is worked on: the blocks are 16KB apart, so the hardware does not see the pattern.
+                        if (bits) __builtin_prefetch(base + (w * 64 + static_cast<size_t>(__builtin_ctzll(bits))) * HeapBlock::kBlockSize, 1, 3);
+                        HeapBlock* b = reinterpret_cast<HeapBlock*>(base + r * HeapBlock::kBlockSize);
+                        if (!(b->fast_sweepable() && !b->has_impure_cells())) {
+                            if (b->fast_sweepable()) {
+                                part.pure.push_back(b);
+                                if (b->has_impure_cells()) {
+                                    const CellKind kind = b->cell_kind();
+                                    b->for_each_dead_impure_cell([&](void* cell) { part.dead.push_back({cell, kind}); });
+                                }
+                            } else {
+                                const CellKind kind = b->cell_kind();
+                                b->for_each_dead_cell([&](void* cell) { part.dead.push_back({cell, kind}); });
+                            }
+                            part.deferred.push_back(b);
+                            continue;
+                        }
+                        part.freed += b->free_dead_bits();
+                        const size_t k = static_cast<size_t>(b->cell_kind());
+                        const size_t lane = size_class_index(b->cell_size()) + (b->pure_origin() ? kNumSizeClasses : 0);
+                        const bool active = b == heap->active_block_[k][lane];
+                        if (!active && b->is_empty()) { part.empty.push_back(b); continue; }
+                        if (!active && !b->is_full()) part.partial[k][lane].push_back(b);
+                        part.live += static_cast<size_t>(b->live_count()) * b->cell_size();
+                        b->set_accounted_live(b->live_count());
+                        ParSweep::Part::Chain& ch = part.chain[k][lane];
+                        if (ch.tail) ch.tail->set_next(b);
+                        else ch.head = b;
+                        ch.tail = b;
+                    }
+                }
+            }
+            for (size_t k = 0; k < kNumCellKinds; k++)
+                for (size_t c = 0; c < kLanes; c++)
+                    if (part.chain[k][c].tail) part.chain[k][c].tail->set_next(nullptr);
+        };
+        // (a small heap is swept on this thread: waking the helpers costs more than its blocks)
+        if (heap->block_count_ >= kParallelSweepMinBlocks) run(task);
+        else task(0, 1);
+        for (int i = 0; i < ps.used; i++) {
+            ParSweep::Part& part = *ps.parts[static_cast<size_t>(i)];
+            out.insert(out.end(), part.dead.begin(), part.dead.end());
+            pure_blocks.insert(pure_blocks.end(), part.pure.begin(), part.pure.end());
+            freed_now += part.freed;
+        }
+        for (LargeCell* lc = heap->large_cells_; lc; lc = lc->next) {
+            if (!lc->marked) out.push_back({reinterpret_cast<char*>(lc) + kLargeHeaderSize, lc->kind, true});
         }
     }
 }

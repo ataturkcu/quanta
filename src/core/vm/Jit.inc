@@ -389,7 +389,10 @@ inline void print() {
     std::fprintf(stderr, "[prof] samples=%u in generated code=%u (%.1f%%) idle=%u\n", g_total, g_total_jit, g_total ? 100.0 * g_total_jit / g_total : 0.0, g_idle);
     for (size_t i = 0; i < order.size() && i < 30; i++) {
         const Slot& sl = *order[i];
-        const FunctionExecutable* pe = sl.fn->get_executable().get();
+        // (a function sampled early can have been collected since: its state is read only from a cell that is still a live object at that address)
+        const Heap::ProbeResult live = Heap::exact_cell(sl.fn);
+        const bool alive = live.cell == sl.fn && live.kind == CellKind::Object && static_cast<const Object*>(live.cell)->get_type() == Object::ObjectType::Function;
+        const FunctionExecutable* pe = alive ? sl.fn->get_executable().get() : nullptr;
         const BytecodeChunk* lc = pe ? pe->bytecode_chunk.get() : nullptr;
         std::fprintf(stderr, "[prof] %5.1f%%  jit=%-6u interp=%-6u  %4u bytes  entry=%d(now %d calls %u verdict %u jit_state %u units %zu)  chunk=%p  %s\n", g_total ? 100.0 * (sl.jit + sl.interp) / g_total : 0.0,
                      sl.jit, sl.interp, sl.bytes, sl.entry, lc ? int(lc->opt_entry) : -1, lc ? unsigned(lc->opt_calls) : 0u, lc ? unsigned(lc->inline_state) : 0u, lc ? unsigned(lc->jit_state) : 0u,
@@ -1360,6 +1363,8 @@ inline void note(const void* start, size_t size, const char* kind, const char* n
 }  // namespace perfmap
 
 bool alloc_exec(const std::vector<uint8_t>& bytes, void*& mem, size_t& size, uint8_t*& start);
+bool map_code(const std::vector<uint8_t>& bytes, void*& mem, size_t& size, uint8_t*& start);
+bool seal_code(void* mem, size_t size);
 
 // Loads the Object* of an object-tagged receiver in rax, or branches to `miss`.
 void stub_unbox_object(Assembler& a, Label& miss) {
@@ -2805,31 +2810,200 @@ void Compiler::emit_insn(size_t idx) {
 }
 
 
+#if defined(__linux__) && defined(__x86_64__)
+// Generated code packed into large chunks, each mapped twice from one memfd: once read+execute, where the code runs, and once read+write, where it is
+// written (by a compile thread) and patched (epoch_moved). A unit used to be a mapping of its own: an mmap, an mprotect and an munmap each, the kernel's
+// zeroing of fresh pages, and a page (and an iTLB entry) for every few hundred bytes of code. Freed units' room is reused, coalesced with its neighbours.
+// Off under valgrind (QUANTA_JIT_CODE_ARENA=0 too): its translations follow the executable view, and a write through the other one, or room reused, is
+// nothing it sees.
+namespace code_arena {
+constexpr size_t kChunkBytes = size_t(8) << 20;
+constexpr size_t kAlign = 64;
+constexpr size_t kMaxChunks = 256;
+struct Chunk { uint8_t* rx; uint8_t* rw; size_t size; };
+inline std::mutex& mu() { static std::mutex m; return m; }
+inline Chunk g_chunks[kMaxChunks];
+inline std::atomic<size_t> g_nchunks{0};
+inline std::multimap<size_t, uint8_t*>& free_by_size() { static std::multimap<size_t, uint8_t*> m; return m; }
+inline std::map<uint8_t*, size_t>& free_by_addr() { static std::map<uint8_t*, size_t> m; return m; }
+inline bool under_valgrind() {
+    const char* p = std::getenv("LD_PRELOAD");
+    return p && std::strstr(p, "vgpreload") != nullptr;
+}
+inline std::atomic<int> g_state{-1};    // -1 not asked yet, 0 off, 1 on
+inline bool enabled() {
+    int s = g_state.load(std::memory_order_acquire);
+    if (s < 0) {
+        const char* e = std::getenv("QUANTA_JIT_CODE_ARENA");
+        s = (e && e[0] == '0') || under_valgrind() ? 0 : 1;
+        g_state.store(s, std::memory_order_release);
+    }
+    return s == 1;
+}
+// The chunk that holds `p` (an address in an executable view), or null.
+inline const Chunk* chunk_of(const void* p) {
+    const size_t n = g_nchunks.load(std::memory_order_acquire);
+    const uint8_t* q = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; i++)
+        if (q >= g_chunks[i].rx && q < g_chunks[i].rx + g_chunks[i].size) return &g_chunks[i];
+    return nullptr;
+}
+inline bool owns(const void* p) { return enabled() && chunk_of(p) != nullptr; }
+inline uint8_t* writable(const void* rx) {
+    const Chunk* c = chunk_of(rx);
+    return c ? c->rw + (static_cast<const uint8_t*>(rx) - c->rx) : nullptr;
+}
+inline void put_free(uint8_t* at, size_t n) {
+    auto& byaddr = free_by_addr();
+    auto& bysize = free_by_size();
+    auto drop = [&](uint8_t* a, size_t len) {
+        auto [lo, hi] = bysize.equal_range(len);
+        for (auto it = lo; it != hi; ++it) if (it->second == a) { bysize.erase(it); break; }
+    };
+    auto next = byaddr.lower_bound(at);
+    if (next != byaddr.begin()) {
+        auto prev = std::prev(next);
+        if (prev->first + prev->second == at && chunk_of(prev->first) == chunk_of(at)) {
+            drop(prev->first, prev->second);
+            at = prev->first;
+            n += prev->second;
+            byaddr.erase(prev);
+        }
+    }
+    next = byaddr.lower_bound(at);
+    if (next != byaddr.end() && at + n == next->first && chunk_of(next->first) == chunk_of(at)) {
+        drop(next->first, next->second);
+        n += next->second;
+        byaddr.erase(next);
+    }
+    byaddr[at] = n;
+    bysize.emplace(n, at);
+}
+inline bool add_chunk(size_t need) {
+    const size_t idx = g_nchunks.load(std::memory_order_relaxed);
+    if (idx >= kMaxChunks) return false;
+    const size_t size = std::max(kChunkBytes, (need + kChunkBytes - 1) / kChunkBytes * kChunkBytes);
+    const int fd = static_cast<int>(syscall(SYS_memfd_create, "quanta-jit", 1u /* MFD_CLOEXEC */));
+    if (fd < 0) return false;
+    if (ftruncate(fd, static_cast<off_t>(size)) != 0) { close(fd); return false; }
+    void* rw = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void* rx = rw == MAP_FAILED ? MAP_FAILED : mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+    close(fd);
+    if (rw == MAP_FAILED || rx == MAP_FAILED) {
+        if (rw != MAP_FAILED) munmap(rw, size);
+        return false;
+    }
+    g_chunks[idx] = Chunk{static_cast<uint8_t*>(rx), static_cast<uint8_t*>(rw), size};
+    g_nchunks.store(idx + 1, std::memory_order_release);
+    put_free(static_cast<uint8_t*>(rx), size);
+    return true;
+}
+// Room for `n` bytes of code (rounded to a cache line): its address in the executable view, or null (the arena is turned off for good when the first chunk
+// cannot be made, and the caller maps the code on its own).
+inline uint8_t* take(size_t& n) {
+    n = (n + kAlign - 1) / kAlign * kAlign;
+    std::lock_guard<std::mutex> lock(mu());
+    auto& bysize = free_by_size();
+    auto it = bysize.lower_bound(n);
+    if (it == bysize.end()) {
+        if (!add_chunk(n)) {
+            if (g_nchunks.load(std::memory_order_relaxed) == 0) g_state.store(0, std::memory_order_release);
+            return nullptr;
+        }
+        it = bysize.lower_bound(n);
+        if (it == bysize.end()) return nullptr;
+    }
+    uint8_t* at = it->second;
+    const size_t have = it->first;
+    bysize.erase(it);
+    free_by_addr().erase(at);
+    if (have > n) put_free(at + n, have - n);
+    return at;
+}
+inline void give(void* rx, size_t n) {
+    std::lock_guard<std::mutex> lock(mu());
+    put_free(static_cast<uint8_t*>(rx), n);
+}
+// The writable view's pages are dropped from the page tables now and then (the code stays in the memfd): a page that is in both views is counted twice in
+// the resident size, and the writable one is touched only while code is copied in or patched. (A copy under way when this runs only faults its page back.)
+inline std::atomic<size_t> g_written{0};
+inline void note_written(size_t n) {
+    if (g_written.fetch_add(n, std::memory_order_relaxed) + n < (size_t(1) << 19)) return;
+    g_written.store(0, std::memory_order_relaxed);
+    const size_t k = g_nchunks.load(std::memory_order_acquire);
+    for (size_t i = 0; i < k; i++) madvise(g_chunks[i].rw, g_chunks[i].size, MADV_DONTNEED);
+}
+}  // namespace code_arena
+#endif
+
+// Gives back what map_code mapped (alloc_exec, the units): to the arena, or the mapping of its own.
+inline void release_code(void* mem, size_t size) {
+#if defined(__linux__) && defined(__x86_64__)
+    if (code_arena::owns(mem)) { code_arena::give(mem, size); return; }
+#endif
+    platform::unmap(mem, size);
+}
+
 // Maps `bytes` as read+execute memory of their own. The code starts at a
 // different cache-line offset in each mapping, not always at the page's start:
 // functions that each began on a page boundary would all compete for the same
 // handful of L1 instruction-cache sets, and the hot head of every one of them
 // would evict the others'.
-bool alloc_exec(const std::vector<uint8_t>& bytes, void*& mem, size_t& size, uint8_t*& start) {
-    static uint32_t counter = 0;
+// The two halves of alloc_exec. The first maps the pages writable and copies the code in: what it costs is mostly the kernel's, giving the fresh pages
+// (zeroed) as the copy touches them, and the optimizing tier does it on its compile thread. The second, on the thread that runs the code, holds the
+// mapping to the budget and makes it executable (never writable again while it can run).
+bool map_code(const std::vector<uint8_t>& bytes, void*& mem, size_t& size, uint8_t*& start) {
+#if defined(__linux__) && defined(__x86_64__)
+    if (code_arena::enabled()) {
+        size_t n = bytes.size() + 16;
+        if (uint8_t* at = code_arena::take(n)) {
+            std::memcpy(code_arena::writable(at), bytes.data(), bytes.size());
+            code_arena::note_written(n);
+            mem = at;
+            size = n;
+            start = at;
+            return true;
+        }
+    }
+#endif
+    static std::atomic<uint32_t> counter{0};
     const size_t page = platform::page_size();
     const size_t lines = page / 64;
-    const size_t offset = (static_cast<size_t>(counter++) * 7 % lines) * 64;
+    const size_t offset = (static_cast<size_t>(counter.fetch_add(1, std::memory_order_relaxed)) * 7 % lines) * 64;
     // (Sixteen bytes past the code are mapped as well: a decoder that reads a whole instruction's window ahead, as valgrind's does, then does not run off
     // the mapping after a last instruction that ends on the page's end.)
     size = (offset + bytes.size() + 16 + page - 1) / page * page;
-    if (g_cfg.mapped_bytes + size > g_cfg.max_mapped_bytes) return false;
     void* p = platform::map_writable(size);
     if (!p) return false;
     std::memcpy(static_cast<uint8_t*>(p) + offset, bytes.data(), bytes.size());
-    // Written once, then never writable again while it can run.
-    if (!platform::make_executable(p, size)) { platform::unmap(p, size); return false; }
     mem = p;
     start = static_cast<uint8_t*>(p) + offset;
+    return true;
+}
+bool seal_code(void* mem, size_t size) {
+#if defined(__linux__) && defined(__x86_64__)
+    if (code_arena::owns(mem)) {
+        if (g_cfg.mapped_bytes + size > g_cfg.max_mapped_bytes) { code_arena::give(mem, size); return false; }
+        // (Written by another thread, in room that may have held code this one ran: a serializing instruction before it runs any of it.)
+        unsigned a = 0, b, c = 0, d;
+        __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d) : : "memory");
+        g_cfg.mapped_bytes += size;
+        prof::note_code(mem, size);
+        return true;
+    }
+#endif
+    if (g_cfg.mapped_bytes + size > g_cfg.max_mapped_bytes || !platform::make_executable(mem, size)) { platform::unmap(mem, size); return false; }
     g_cfg.mapped_bytes += size;
 #if defined(__linux__) && defined(__x86_64__)
-    prof::note_code(p, size);
+    prof::note_code(mem, size);
 #endif
+    return true;
+}
+bool alloc_exec(const std::vector<uint8_t>& bytes, void*& mem, size_t& size, uint8_t*& start) {
+    // (The budget is asked first as well: a unit it turns down is not mapped at all.)
+    if (g_cfg.mapped_bytes + bytes.size() > g_cfg.max_mapped_bytes) return false;
+    if (!map_code(bytes, mem, size, start)) return false;
+    if (!seal_code(mem, size)) { mem = nullptr; return false; }
     return true;
 }
 
@@ -2943,13 +3117,13 @@ void free_code(JitCode* c) noexcept {
     if (!c) return;
     g_opt_codes.erase(c);
     if (c->mem) {
-        platform::unmap(c->mem, c->mem_size);
+        release_code(c->mem, c->mem_size);
         g_cfg.mapped_bytes -= c->mem_size;
     }
     for (auto& u : c->opt_units) {
         if (!u.mem) continue;      // (given back by the reclaim pass)
         epoch_sites_forget(u.mem);
-        platform::unmap(u.mem, u.mem_size);
+        release_code(u.mem, u.mem_size);
         g_cfg.mapped_bytes -= u.mem_size;
         g_cfg.opt_live_bytes -= u.mem_size;
     }
@@ -3058,8 +3232,10 @@ bool chunk_has_loop(const BytecodeChunk& chunk) noexcept {
 // nothing (206 MB), 12 cost 226, all of them 242, and the cause is not found (not the thunk's own memory: 3 MB over 99 builds; not the roots it holds, not the collector's cadence,
 // not the safepoint count; a rebuilt unit's generic string `+` and the collector's phase are what it follows).
 // Since then the collector's trigger has changed and the same script stays at 196 MB with 40, which takes 280M instructions (1.8%) off it: callees whose budget
-// ran out were going through the generic call path, over 400k calls.
-inline const uint32_t g_thunk_rebuild_total = [] { const char* e = std::getenv("QUANTA_THUNK_REBUILD_TOTAL"); return static_cast<uint32_t>(e ? std::atoi(e) : 40); }();
+// ran out were going through the generic call path, over 400k calls. 400 (Dec 26): GameBoy's opcode handlers are called from a dispatch table, and with 40 the
+// budget ran out on them: those whose thunks went stale were called through the helper for the rest of the run (GameBoy -4.6% with 400); the script stays at
+// 264-269 MB and 0.2% fewer instructions.
+inline const uint32_t g_thunk_rebuild_total = [] { const char* e = std::getenv("QUANTA_THUNK_REBUILD_TOTAL"); return static_cast<uint32_t>(e ? std::atoi(e) : 400); }();
 inline uint32_t g_thunk_rebuilt_total = 0;
 inline const uint32_t g_thunk_big_min_runs = [] { const char* e = std::getenv("QUANTA_THUNK_BIG_MIN_RUNS"); return static_cast<uint32_t>(e ? std::atoi(e) : 256); }();
 inline const uint32_t g_thunk_big_first_runs = [] { const char* e = std::getenv("QUANTA_THUNK_BIG_FIRST_RUNS"); return static_cast<uint32_t>(e ? std::atoi(e) : 4); }();
@@ -3094,7 +3270,19 @@ inline thread_local std::unordered_map<uint64_t, std::unique_ptr<NativeThunk>> g
 // the thunk the map held for it. Emptied whenever the map changes (an entry added, replaced or erased), so it never names a thunk the map no longer has.
 struct NativeThunkFront { uint64_t key; NativeThunk* nt; };
 inline thread_local NativeThunkFront g_native_thunk_front[256] = {};
-inline void native_thunk_front_clear() noexcept { for (auto& e : g_native_thunk_front) e = {0, nullptr}; }
+// The thunks that calls at sites with more callees than ways were last given (helper_call_fn), by site and function: emptied with the front whenever a
+// thunk is made or let go, so no entry outlives its thunk.
+struct MegaCall { const JitCallIC* ic; uint64_t fn_bits; NativeThunk* nt; uint64_t gen; uint64_t shape; };      // shape: the call's argument count and `new` bit
+// (gen: the collection the entry was made after, or kMegaPinned for a function its thunk holds -- one that cannot have been freed while the thunk stands, so the entry
+// holds across collections: a dispatch table's functions, which every collection otherwise sent back through the helper one call each.)
+constexpr uint64_t kMegaPinned = ~0ull;
+constexpr size_t kMegaCalls = 1024;
+inline thread_local MegaCall g_mega_calls[kMegaCalls] = {};
+// (mega false: a thunk was only made, which leaves every entry of the call table naming a thunk that stands.)
+inline void native_thunk_front_clear(bool mega = true) noexcept {
+    for (auto& e : g_native_thunk_front) e = {0, nullptr};
+    if (mega) for (auto& e : g_mega_calls) e = {nullptr, 0, nullptr, 0, 0};
+}
 // A chunk whose closures stopped sharing their caches (shared_slot_refused): an entry the call sites found for its code is no longer every closure's, so the code ways that name it go.
 void forget_code_ways(const BytecodeChunk* chunk) noexcept {
     for (auto& [key, nt] : g_native_thunks) {
@@ -3138,17 +3326,20 @@ struct EpochSiteOut { uint32_t off; uint32_t target; uint8_t kind; uint64_t expe
 inline void epoch_sites_add(void* mem, uint8_t* start, const std::vector<EpochSiteOut>& sites);
 // One list per kind, so that a move of one epoch looks only at the sites on it; g_epoch_seen is each epoch's value at the last look, and a kind
 // whose epoch still has it is skipped (a site is registered only while it holds, Opt.inc's install patches any that does not).
-static thread_local std::vector<EpochSiteReg> g_epoch_sites[6];   // (static: an inline one left lld-link with ThinLTO on Windows an associative COMDAT whose symbol was gone)
-static thread_local uint64_t g_epoch_seen[5] = {~uint64_t(0), ~uint64_t(0), ~uint64_t(0), ~uint64_t(0), ~uint64_t(0)};
+static thread_local std::vector<EpochSiteReg> g_epoch_sites[7];   // (static: an inline one left lld-link with ThinLTO on Windows an associative COMDAT whose symbol was gone)
+static thread_local uint64_t g_epoch_seen[7] = {~uint64_t(0), ~uint64_t(0), ~uint64_t(0), ~uint64_t(0), ~uint64_t(0), ~uint64_t(0), ~uint64_t(0)};
 // The jump written over the no-op at `at` (code at offset `off` of its unit) to the unit's offset `target`.
 inline void epoch_site_jump(uint8_t* at, uint32_t off, uint32_t target) {
     const int32_t rel = static_cast<int32_t>(static_cast<int64_t>(target) - static_cast<int64_t>(off + 5));
+#if defined(__linux__) && defined(__x86_64__)
+    if (uint8_t* rw = code_arena::owns(at) ? code_arena::writable(at) : nullptr) at = rw;
+#endif
     at[0] = 0xE9;
     std::memcpy(at + 1, &rel, 4);
 }
 void epoch_moved() noexcept;
 inline uint64_t epoch_now(uint8_t kind) {
-    return kind == 4 ? Object::const_epoch() : kind == 3 ? Environment::binding_shadow_epoch() : kind ? Object::descriptor_epoch() : Object::proto_epoch();
+    return kind == 6 ? ArrayBuffer::detach_epoch() : kind == 4 ? Object::const_epoch() : kind == 3 ? Environment::binding_shadow_epoch() : kind ? Object::descriptor_epoch() : Object::proto_epoch();
 }
 // Whether a site still holds: kind 5 is a shape's facts (the shape in the word, the facts it needs off in its low bits: Shape::facts), the others an epoch's value.
 inline bool epoch_site_holds(uint8_t kind, uint64_t expect) {
@@ -3156,31 +3347,49 @@ inline bool epoch_site_holds(uint8_t kind, uint64_t expect) {
     return epoch_now(kind) == expect;
 }
 inline void fault_sites_forget(void* mem);
+inline void fault_sites_forget_all(const std::vector<void*>& sorted_mems);
+// While the reclaim pass frees units (opt_reclaim), the units' sites are collected here and taken off the lists in one pass at its end: each list walked once
+// for every unit it frees was most of what the pass cost. Nothing makes or runs code between, so a site of a freed unit is never looked at meanwhile.
+static thread_local std::vector<void*>* g_epoch_forget_batch = nullptr;
 inline void epoch_sites_forget(void* mem) {
+    if (g_epoch_forget_batch) { g_epoch_forget_batch->push_back(mem); return; }
     for (auto& v : g_epoch_sites)
         if (!v.empty()) std::erase_if(v, [mem](const EpochSiteReg& r) { return r.mem == mem; });
     fault_sites_forget(mem);
 }
+inline void epoch_sites_forget_all(std::vector<void*>& mems) {
+    if (mems.empty()) return;
+    std::sort(mems.begin(), mems.end());
+    for (auto& v : g_epoch_sites)
+        if (!v.empty()) std::erase_if(v, [&mems](const EpochSiteReg& r) { return std::binary_search(mems.begin(), mems.end(), r.mem); });
+    fault_sites_forget_all(mems);
+}
 // ---- type checks left to a memory access (Emitter::fault_sites) ----
 // Each unit's accesses that stand for a type check, by address: a fault at one of them (a value of another tag made an address the hardware refuses)
-// continues at the check's deoptimization. Kept sorted for the handler, which runs on the thread whose code faulted and only reads.
+// continues at the check's deoptimization. Kept per unit (the units sorted by where their code is, each one's sites by offset) for the handler, which runs
+// on the thread whose code faulted and only reads: one sorted list of every site had each new unit's sites inserted one at a time into the middle of it.
 struct FaultSiteOut { uint32_t off; uint32_t target; };
-struct FaultSiteReg { uintptr_t at; uintptr_t target; void* mem; };
-inline constinit thread_local std::vector<FaultSiteReg>* g_fault_sites = nullptr;
-inline void fault_sites_add(void* mem, uint8_t* start, const std::vector<FaultSiteOut>& sites);
+struct FaultUnit { uintptr_t lo, hi; void* mem; std::vector<FaultSiteOut> sites; };    // [lo, hi): the unit's code; sites by off, from lo
+inline constinit thread_local std::vector<FaultUnit>* g_fault_units = nullptr;
+inline void fault_sites_add(void* mem, uint8_t* start, const std::vector<FaultSiteOut>& sites, size_t code_bytes);
 inline void fault_sites_forget(void* mem) {
-    if (g_fault_sites && !g_fault_sites->empty()) std::erase_if(*g_fault_sites, [mem](const FaultSiteReg& r) { return r.mem == mem; });
+    if (g_fault_units && !g_fault_units->empty()) std::erase_if(*g_fault_units, [mem](const FaultUnit& u) { return u.mem == mem; });
+}
+inline void fault_sites_forget_all(const std::vector<void*>& sorted_mems) {
+    if (g_fault_units && !g_fault_units->empty())
+        std::erase_if(*g_fault_units, [&sorted_mems](const FaultUnit& u) { return std::binary_search(sorted_mems.begin(), sorted_mems.end(), u.mem); });
 }
 #include "Opt.inc"
 #if defined(__linux__) && defined(__x86_64__)
 inline void epoch_sites_add(void* mem, uint8_t* start, const std::vector<EpochSiteOut>& sites) {
-    for (const auto& e : sites) g_epoch_sites[e.kind < 6 ? e.kind : 5].push_back({start + e.off, start + e.target, mem, e.kind, e.expect});
+    for (const auto& e : sites) g_epoch_sites[e.kind < 7 ? e.kind : 5].push_back({start + e.off, start + e.target, mem, e.kind, e.expect});
     if (!sites.empty()) Object::epoch_moved_hook_ = &epoch_moved;
 }
 void epoch_moved() noexcept {
-    bool look[6];
+    bool look[7];
     bool any = false;
-    for (uint8_t k = 0; k < 5; ++k) {
+    for (uint8_t k = 0; k < 7; ++k) {
+        if (k == 5) continue;
         const uint64_t now = epoch_now(k);
         look[k] = now != g_epoch_seen[k] && !g_epoch_sites[k].empty();
         g_epoch_seen[k] = now;
@@ -3192,26 +3401,33 @@ void epoch_moved() noexcept {
     if (!any) return;
     const size_t page = platform::page_size();
     std::vector<uintptr_t> pages;
-    for (uint8_t k = 0; k < 6; ++k) {
+    for (uint8_t k = 0; k < 7; ++k) {
         if (!look[k]) continue;
         for (const EpochSiteReg& r : g_epoch_sites[k]) {
             if (epoch_site_holds(r.kind, r.expect)) continue;
+#if defined(__linux__) && defined(__x86_64__)
+            if (code_arena::owns(r.at)) continue;      // (written through the arena's writable view)
+#endif
             const uintptr_t p0 = reinterpret_cast<uintptr_t>(r.at) & ~(page - 1), p1 = (reinterpret_cast<uintptr_t>(r.at) + 4) & ~(page - 1);
             pages.push_back(p0);
             if (p1 != p0) pages.push_back(p1);
         }
     }
-    if (pages.empty()) return;
     std::sort(pages.begin(), pages.end());
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
     for (uintptr_t pg : pages) mprotect(reinterpret_cast<void*>(pg), page, PROT_READ | PROT_WRITE);
-    for (uint8_t k = 0; k < 6; ++k) {
+    for (uint8_t k = 0; k < 7; ++k) {
         if (!look[k]) continue;
         std::erase_if(g_epoch_sites[k], [&](const EpochSiteReg& r) {
             if (epoch_site_holds(r.kind, r.expect)) return false;
             const int32_t rel = static_cast<int32_t>(r.target - (r.at + 5));
-            r.at[0] = 0xE9;
-            std::memcpy(r.at + 1, &rel, 4);
+            uint8_t* w = r.at;
+#if defined(__linux__) && defined(__x86_64__)
+            if (uint8_t* rw = code_arena::owns(r.at) ? code_arena::writable(r.at) : nullptr) w = rw;
+#endif
+            uint8_t patch[5] = {0xE9};
+            std::memcpy(patch + 1, &rel, 4);
+            std::memcpy(w, patch, 5);
             return true;
         });
     }
@@ -3226,15 +3442,24 @@ inline struct sigaction g_old_segv{}, g_old_bus{};
 inline void fault_handler(int sig, siginfo_t* info, void* ucv) {
     auto* uc = static_cast<ucontext_t*>(ucv);
     const uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
-    if (const std::vector<FaultSiteReg>* v = g_fault_sites; v && !v->empty()) {
-        size_t lo = 0, hi = v->size();
+    if (const std::vector<FaultUnit>* v = g_fault_units; v && !v->empty()) {
+        size_t lo = 0, hi = v->size();          // the first unit that starts past pc
         while (lo < hi) {
             const size_t mid = (lo + hi) / 2;
-            if ((*v)[mid].at < pc) lo = mid + 1; else hi = mid;
+            if ((*v)[mid].lo <= pc) lo = mid + 1; else hi = mid;
         }
-        if (lo < v->size() && (*v)[lo].at == pc) {
-            uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>((*v)[lo].target);
-            return;
+        if (lo > 0 && pc < (*v)[lo - 1].hi) {
+            const FaultUnit& u = (*v)[lo - 1];
+            const uint32_t off = static_cast<uint32_t>(pc - u.lo);
+            size_t a = 0, b = u.sites.size();
+            while (a < b) {
+                const size_t mid = (a + b) / 2;
+                if (u.sites[mid].off < off) a = mid + 1; else b = mid;
+            }
+            if (a < u.sites.size() && u.sites[a].off == off) {
+                uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(u.lo + u.sites[a].target);
+                return;
+            }
         }
     }
     // Not one of ours: what was there before.
@@ -3246,7 +3471,7 @@ inline void fault_handler(int sig, siginfo_t* info, void* ucv) {
     sigemptyset(&dfl.sa_mask);
     sigaction(sig, &dfl, nullptr);      // (the access runs again and the default action takes the process)
 }
-inline void fault_sites_add(void* mem, uint8_t* start, const std::vector<FaultSiteOut>& sites) {
+inline void fault_sites_add(void* mem, uint8_t* start, const std::vector<FaultSiteOut>& sites, size_t code_bytes) {
     if (sites.empty()) return;
     static std::once_flag once;
     std::call_once(once, [] {
@@ -3257,14 +3482,14 @@ inline void fault_sites_add(void* mem, uint8_t* start, const std::vector<FaultSi
         sigaction(SIGSEGV, &sa, &g_old_segv);
         sigaction(SIGBUS, &sa, &g_old_bus);      // (an address the hardware refuses through rbp or rsp is a stack-segment fault: SIGBUS, not SIGSEGV)
     });
-    if (!g_fault_sites) g_fault_sites = new std::vector<FaultSiteReg>();
-    for (const auto& e : sites) {
-        const FaultSiteReg r{reinterpret_cast<uintptr_t>(start + e.off), reinterpret_cast<uintptr_t>(start + e.target), mem};
-        g_fault_sites->insert(std::lower_bound(g_fault_sites->begin(), g_fault_sites->end(), r, [](const FaultSiteReg& a, const FaultSiteReg& b) { return a.at < b.at; }), r);
-    }
+    if (!g_fault_units) g_fault_units = new std::vector<FaultUnit>();
+    FaultUnit u{reinterpret_cast<uintptr_t>(start), reinterpret_cast<uintptr_t>(start) + code_bytes, mem, sites};
+    std::sort(u.sites.begin(), u.sites.end(), [](const FaultSiteOut& a, const FaultSiteOut& b) { return a.off < b.off; });
+    auto at = std::lower_bound(g_fault_units->begin(), g_fault_units->end(), u.lo, [](const FaultUnit& x, uintptr_t lo) { return x.lo < lo; });
+    g_fault_units->insert(at, std::move(u));
 }
 #else
-inline void fault_sites_add(void*, uint8_t*, const std::vector<FaultSiteOut>&) {}
+inline void fault_sites_add(void*, uint8_t*, const std::vector<FaultSiteOut>&, size_t) {}
 #endif
 inline void forget_pending_thunk_compile(const BytecodeChunk* chunk) { opt::g_pending_compiles.erase({chunk, 0u, true}); }
 
@@ -3489,7 +3714,7 @@ void opt_unit_release(JitCode::OptUnit& u) {
             });
     }
     epoch_sites_forget(u.mem);
-    platform::unmap(u.mem, u.mem_size);
+    release_code(u.mem, u.mem_size);
     g_cfg.mapped_bytes -= u.mem_size;
     g_cfg.opt_live_bytes -= u.mem_size;
     auto rt = std::move(u.rt);
@@ -3552,11 +3777,15 @@ bool opt_reclaim() {
     if (!ranges.empty()) {
         std::unique_ptr<bool[]> hit(new bool[ranges.size()]());
         Collector::stack_words_hit(ranges.data(), ranges.size(), hit.get());
+        std::vector<void*> forget;
+        g_epoch_forget_batch = &forget;
         for (size_t i = 0; i < who.size(); i++) {
             if (hit[i]) continue;
             freed += who[i].first->opt_units[who[i].second].mem_size;
             opt_unit_release(who[i].first->opt_units[who[i].second]);
         }
+        g_epoch_forget_batch = nullptr;
+        epoch_sites_forget_all(forget);
     }
     if (opt::config().log) std::fprintf(stderr, "[opt] reclaim: %zu units given up, %zu bytes freed, %zu bytes alive\n", killed, freed, g_cfg.opt_live_bytes);
     return freed > 0;
@@ -3588,6 +3817,9 @@ int opt_osr(Frame& f, uint32_t target, const Value& acc) {
     if (ui < 0) {
         if (refused.count({&chunk, target})) return 0;
         init_once();
+        // A compile of this entry still running on the compile thread: the interpreter goes on (asked before a unit is made to take the result: making
+        // one allocates, and a hot loop or function asks again at every back edge or call until the compile is done).
+        if (!opt::g_pending_compiles.empty() && opt::compile_running(chunk, target, false)) { opt::g_compile_pending = true; return 0; }
         JitCode::OptUnit made;
         bool compiled;
         // A compile of this entry on the compile thread: taken when it is done, and the interpreter goes on until then.
@@ -3791,7 +4023,7 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
         const char* kind = gkind ? gkind : "";
         // An integer speculation that failed (a sum or a product that left the int32 range, a loop variable that was not an integer): the next build keeps that
         // operation (or the variables entering that loop) as doubles instead of leaving the instruction to the interpreter.
-        const bool int_guard = !std::strcmp(kind, "AddI") || !std::strcmp(kind, "SubI") || !std::strcmp(kind, "MulI") || !std::strcmp(kind, "CheckI32");
+        const bool int_guard = !std::strcmp(kind, "AddI") || !std::strcmp(kind, "SubI") || !std::strcmp(kind, "MulI") || !std::strcmp(kind, "CheckI32") || !std::strcmp(kind, "ModI");
         // A callee that none of the inlined ones matched: the site stays inlined for those and calls the rest through the runtime (the next build).
         const bool call_guard = !std::strcmp(kind, "CheckFn") || !std::strcmp(kind, "CallNative");
         const bool trap = !std::strcmp(kind, "Trap");
@@ -3826,6 +4058,8 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
             if (++av.global_split_fails >= opt::config().split_retries + 1) av.no_global_split = true;
         } else if (evar == -2) {
             learned = av.epoch_rebuilds++ < opt::config().max_epoch_rebuilds;      // a global epoch moved: the next build reads the new one
+        } else if (!std::strcmp(kind, "Rt")) {
+            learned = av.prim_failed.insert({sc, site_in_sc}).second;      // (a generic operation met an object: the next build lets it run script)
         } else if ((!std::strcmp(kind, "EqTag") || !std::strcmp(kind, "NeTag")) && site_in_sc < sc->code.size() &&
                    (static_cast<Op>(sc->code[site_in_sc]) == Op::TestEq || static_cast<Op>(sc->code[site_in_sc]) == Op::TestNe)) {
             learned = av.loose_failed.insert({sc, site_in_sc}).second;      // (`==` of objects met something else: that site takes the generic operation)
@@ -3839,7 +4073,8 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
                 learned = !kf->plain_failed;
                 kf->plain_failed = true;
             }
-        } else if ((!std::strcmp(kind, "LoadProtoPoly") || !std::strcmp(kind, "LoadPoly") || !std::strcmp(kind, "StorePoly")) && av.poly_retry[{sc, site_in_sc}]++ < opt::config().poly_retries) {
+        } else if ((!std::strcmp(kind, "LoadProtoPoly") || !std::strcmp(kind, "LoadPoly") || !std::strcmp(kind, "StorePoly")) &&
+                   av.poly_retry[{sc, site_in_sc}]++ < (!std::strcmp(kind, "StorePoly") && inlined ? opt::config().store_poly_retries : opt::config().poly_retries)) {
             learned = true;          // (a new receiver shape: the site's feedback now holds it, and the next build speculates on it too)
         } else if (call_guard && opt::config().fallback) {
             learned = av.fallback.insert({sc, site_in_sc}).second || !av.fallback_all;
@@ -3886,9 +4121,23 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
         // A chunk that keeps being wrong about numbers is made cautious. (Only failures a cautious unit would not have had count: a shape or a callee that changed says nothing of numbers.)
         if (learned && (int_guard || !std::strcmp(kind, "CheckNum") || !std::strcmp(kind, "LoadLookup") || !std::strcmp(kind, "CheckDense")) &&
             ++av.soft_fails >= (big_unit && opt::config().wide_soft ? 1u : opt::config().soft_after) && chunk.code.size() >= opt::config().soft_bytes) av.soft = true;
+        if (learned && (int_guard || !std::strcmp(kind, "CheckNum")) &&
+            ++av.soft_num_fails >= (big_unit && opt::config().wide_soft ? 1u : opt::config().soft_after) && chunk.code.size() >= opt::config().soft_bytes) av.soft_num = true;
+        // A unit whose graph was built before the chunk learned something (a compile on the compile thread while another unit of the chunk failed and taught it) fails
+        // on what the chunk already knows: it is built again, with the lesson, rather than left to fail at every entry.
+        if (!learned && !opt::config().stress && opt::config().stale_units && ui >= 0 && static_cast<size_t>(ui) < jc->opt_units.size() &&
+            jc->opt_units[ui].built_deaths < av.deaths) {
+            learned = true;
+            if (opt::config().log) std::fprintf(stderr, "[opt]   the unit was built before the chunk's latest lesson: built again\n");
+        }
         if (opt::config().log) std::fprintf(stderr, "[opt]   learning: kind %s gpc %u: %s, epoch rebuilds %u, evar %d\n", gkind ? gkind : "?", gpc, learned ? "new" : "already known", av.epoch_rebuilds, evar);
         if (learned) {
-            av.wait = av.deaths++;
+            // (The wait grows faster than the count of deaths once there have been a few: a big function with hundreds of sites learns one of them per death, and a
+            // build of it that waits longer has met more of them; a compiler's run spent tens of megabytes of code rebuilding a handful of such functions.)
+            // Only for a chunk whose units have come to megabytes of code between them: rebuilding a unit of a few kilobytes as soon as it has learned is what pays.
+            if (ui >= 0 && static_cast<size_t>(ui) < jc->opt_units.size()) av.dead_bytes += jc->opt_units[ui].code_bytes;
+            av.wait = av.dead_bytes < opt::config().death_wait_bytes ? av.deaths : std::min<uint32_t>(std::max<uint32_t>(av.deaths, 1) << std::min<uint32_t>(av.dead_bytes / opt::config().death_wait_bytes, 12), opt::config().death_wait_max);
+            av.deaths++;
             jc->opt_units[ui].entries.clear();         // the unit is dead; a later offer compiles it again
             chunk.direct = nullptr;
             refused.erase({&chunk, target});
@@ -4736,6 +4985,59 @@ static const void* build_call_scan() {
     a.mov_store32(mem(RBX, static_cast<int32_t>(opt::FrameOff::instr_pc)), R10);      // (where a stack trace names the call)
     a.jmp_reg(RAX);
     a.bind(generic_l);
+#if !defined(QUANTA_JIT_ARCH_A64) && !defined(QUANTA_JIT_WIN64)
+    if (opt::config().mega_calls && opt::config().mega_scan) {
+        // A site with more callees than ways: the thunk the helper's front would find for this site and function (g_mega_calls, the thread's own), entered from
+        // here as a way's would be. The same questions helper_call_fn asks: the site, the function, the count and `new` bit, no collection since, a thunk that stands.
+        Label mega_miss;
+        static_assert(sizeof(MegaCall) == 40, "the stub indexes MegaCall by 40 bytes");
+        a.mov(R10, RAX);
+        a.shr_imm(R10, 4);
+        a.mov(R8, abi::A1);
+        a.shr_imm(R8, 4);
+        a.xor_(R10, R8);
+        a.mov(R8, abi::A1);
+        a.shr_imm(R8, 13);
+        a.xor_(R10, R8);
+        a.and_imm(R10, static_cast<int32_t>(kMegaCalls - 1));
+        a.lea(R10, mem_idx(R10, R10, 4, 0));                    // x5
+        a.mov_imm64(R8, reinterpret_cast<uint64_t>(&g_mega_calls[0]));
+        a.lea(R10, mem_idx(R8, R10, 8, 0));                     // the entry: base + index * 40
+        a.cmp_load(RAX, mem(R10, static_cast<int32_t>(offsetof(MegaCall, ic))));
+        a.jcc(CC_NE, mega_miss);
+        a.cmp_load(abi::A1, mem(R10, static_cast<int32_t>(offsetof(MegaCall, fn_bits))));
+        a.jcc(CC_NE, mega_miss);
+        a.mov(R8, R11);
+        a.and_imm(R8, 0x3F);
+        a.cmp_load(R8, mem(R10, static_cast<int32_t>(offsetof(MegaCall, shape))));
+        a.jcc(CC_NE, mega_miss);
+        Label gen_ok;
+        if (opt::config().mega_pinned) {
+            a.cmp_mem_imm(mem(R10, static_cast<int32_t>(offsetof(MegaCall, gen))), -1);      // kMegaPinned
+            a.jcc(CC_E, gen_ok);
+        }
+        a.mov_imm64(R8, reinterpret_cast<uint64_t>(&Collector::sweep_generation_));
+        a.mov_load(R8, mem(R8, 0));
+        a.cmp_load(R8, mem(R10, static_cast<int32_t>(offsetof(MegaCall, gen))));
+        a.jcc(CC_NE, mega_miss);
+        a.bind(gen_ok);
+        a.mov_load(R10, mem(R10, static_cast<int32_t>(offsetof(MegaCall, nt))));
+        a.cmp8_mem_imm(mem(R10, static_cast<int32_t>(offsetof(NativeThunk, ok))), 1);
+        a.jcc(CC_NE, mega_miss);
+        a.cmp8_mem_imm(mem(R10, static_cast<int32_t>(offsetof(NativeThunk, building))), 0);
+        a.jcc(CC_NE, mega_miss);
+        a.cmp8_mem_imm(mem(R10, static_cast<int32_t>(offsetof(NativeThunk, stale))), 0);
+        a.jcc(CC_NE, mega_miss);
+        a.cmp8_mem_imm(mem(R10, static_cast<int32_t>(offsetof(NativeThunk, closed))), 0);
+        a.jcc(CC_NE, mega_miss);
+        a.mov_load(R10, mem(R10, static_cast<int32_t>(offsetof(NativeThunk, slim))));
+        a.test(R10, R10);
+        a.jcc(CC_E, mega_miss);
+        a.mov(RAX, R10);
+        a.jmp(enter);
+        a.bind(mega_miss);
+    }
+#endif
     a.mov_store(mem(abi::A3, static_cast<int32_t>(8 * opt::kCallFnIcSlot)), RAX);       // (the helper learns which cache it is for)
     a.mov_store(mem(abi::A3, static_cast<int32_t>(8 * opt::kCallFnMetaSlot)), R11);     // (and the call's count of arguments, flags and pc)
     a.mov_imm64(RAX, reinterpret_cast<uint64_t>(generic));
@@ -4946,6 +5248,7 @@ inline bool native_thunk_rebuild(Frame& caller, NativeThunk& t, Function* fn, co
 // The compile of a thunk's unit that the compile thread was given, taken if it is done (with the call now made as the peek a build started again would need).
 inline void native_thunk_poll(Frame& caller, NativeThunk& t, const Value& this_value, const Value* argv, uint32_t argc) {
     BytecodeChunk& ch = *t.chunk;
+    if (opt::compile_running(ch, 0, true)) return;     // (still building: nothing to set up a take for)
     Value bank[2 + opt::kCallFnMaxArgs];
     bank[0] = Value(t.build_fn);
     bank[1] = this_value;
@@ -5102,10 +5405,17 @@ inline QUANTA_JIT_ABI uint64_t native_exit(Frame* f, uint64_t status, JitRt* exi
 // The calls a unit does not inline run through a step, on the native stack; a deep chain of them stays with the interpreter.
 
 #ifdef QUANTA_OPT_BACKEND
+// The count after one more call: a call of a big function counts for more than one (it is that much more of the interpreter's time, as a back edge counts
+// for its loop), so that a function called a few hundred times rather than thousands, a compression routine of 6 KB of bytecode, still gets a body of its own.
+inline uint16_t entry_call_weight(const BytecodeChunk& chunk, uint16_t calls) {
+    const uint32_t div = opt::config().entry_div;
+    const uint32_t w = 1 + (div ? static_cast<uint32_t>(chunk.code.size()) / div : 0);
+    return static_cast<uint16_t>(std::min<uint32_t>(calls + w, 0xFFFF));
+}
 void opt_note_call(const BytecodeChunk& chunk, Frame& callee) {
     if (chunk.opt_entry == 2) return;
     if (chunk.opt_entry == 0) {
-        if (++chunk.opt_calls < opt::config().entry_arm_at) return;
+        if ((chunk.opt_calls = entry_call_weight(chunk, chunk.opt_calls)) < opt::config().entry_arm_at) return;
         init_once();
         if (!g_cfg.opt || !opt::config().enabled || !opt::config().entry || chunk.code.size() == 0 ||
             chunk.code.size() > opt::config().max_insns * 8u) {
@@ -5151,11 +5461,20 @@ int opt_fn_enter(Frame& f) {
     if (chunk.opt_entry == 3) {
         if (!entry_depth_ok()) return 0;
         const int r = opt_osr(f, 0, f.acc);
-        if (r == 0 && opt_refused().count({&chunk, 0})) opt_entry_settled(chunk, 2);
+        if (r == 0 && opt_refused().count({&chunk, 0})) { opt_entry_settled(chunk, 2); return r; }
+        // The unit this chunk was entered by is gone (thrown away after its guards failed, or reclaimed) and none was entered now: the chunk goes back to counting
+        // its calls, which costs a call next to nothing, instead of asking the tier at every call until a new unit is made (a compiler's run of a few hundred
+        // such functions spent more on the asking than on the calls).
+        if (r != 1 && r != 3 && opt::config().entry_rearm) {
+            bool live = false;
+            if (JitCode* jc = chunk.jit.get())
+                for (auto& u : jc->opt_units) { for (auto& e : u.entries) if (e.first == 0) { live = true; break; } if (live) break; }
+            if (!live) { chunk.opt_entry = 1; chunk.opt_calls = 0; }
+        }
         return r;
     }
     if (chunk.opt_entry != 1) return 0;
-    if (chunk.opt_calls < opt::config().entry_compile_at) { chunk.opt_calls++; return 0; }
+    if (chunk.opt_calls < opt::config().entry_compile_at) { chunk.opt_calls = entry_call_weight(chunk, chunk.opt_calls); return 0; }
     if (opt_refused().count({&chunk, 0})) { opt_entry_settled(chunk, 2); return 0; }
     if (!entry_depth_ok()) return 0;
     const int r = opt_osr(f, 0, f.acc);

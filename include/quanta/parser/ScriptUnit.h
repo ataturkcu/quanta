@@ -218,6 +218,11 @@ struct BodyScopeInfo {
     // Whether the body opens with a "use strict" directive. Recorded for the
     // same reason as body_end: a body stepped over cannot be asked.
     bool body_strict = false;
+    // Made from the body's tokens, without parsing it (Parser::preparse_body): every name the body spells is in
+    // captured, all_names and free_names alike, which says more than a parse would and never less. The body's own
+    // compile wants better, so the parse that reads it back the first time it is called writes the record again
+    // from what it read (Parser::parse_body_at).
+    bool approximate = false;
 };
 
 class ScriptUnit {
@@ -349,6 +354,10 @@ public:
     // A unit that several realms run (a compiled Script): the executables a node keeps for itself are then good for
     // one realm each, and the node checks. Off for every other unit, which has one run and pays nothing.
     bool shared() const { return shared_; }
+    // Whether some body of this unit may have no record yet, or only one made from its tokens (BodyScopeInfo::approximate):
+    // a parse that steps over bodies makes the missing ones from the tokens instead of reading them.
+    bool lazy_records() const { return lazy_records_; }
+    void set_lazy_records(bool on) { lazy_records_ = on; }
     // A body read back out of a shared unit (one more than one realm runs) is parsed by each realm's executable of its function, and by an executable
     // whose tree was let go after its compile and is asked for again. From the second read of one body on, the tree is kept here and lent out:
     // it is what its source says, whoever reads it (what a node keeps for an executable or a template object is checked against the realm asking).
@@ -396,6 +405,7 @@ private:
     std::mutex shared_bodies_mu_;
     mutable uint32_t ref_count_ = 0;
     bool shared_ = false;
+    bool lazy_records_ = false;
     std::string filename_;
 
     static constinit thread_local ScriptUnit* building_;

@@ -142,6 +142,12 @@ public:
     // True between a major cycle's first slice and its last (quiescence).
     // No minor collection runs while true.
     static bool major_in_progress() { return major_in_progress_; }
+    // A container that write_barrier_value would answer with nothing for any value: no major open (nothing to shade) and the cell is young (not marked),
+    // which a minor reaches from the roots. Only for a cell base in a block of this thread's heap (an object just made).
+    static bool young_container(const void* cell) {
+        if (major_in_progress_ || Heap::any_large_cell().load(std::memory_order_relaxed)) return false;
+        return !HeapBlock::from_cell(cell)->test_mark(cell);
+    }
     // For a weak table that hands a string out during an incremental mark: marks it for that cycle.
     static void shade_string(String* s);
     // A number for the minor collection that is running, different for each, and 0 outside one. Nothing runs script or writes feedback while a minor traces, so
@@ -172,7 +178,7 @@ public:
     static void write_barrier(const void* cell) {
         if (__builtin_expect(!cell, 0)) return;
         if (__builtin_expect(!Heap::any_large_cell().load(std::memory_order_relaxed), 1) &&
-            !HeapBlock::from_cell(cell)->test_mark(cell)) {
+            (!HeapBlock::from_cell(cell)->any_marked() || !HeapBlock::from_cell(cell)->test_mark(cell))) {
             return;
         }
         write_barrier_slow(cell);

@@ -131,6 +131,21 @@ public:
             buffer->initialize_prototype(current_realm().array_buffer_proto);
             return Value(buffer.release());
         });
+
+        // performance.now(): milliseconds since the shell started, from the monotonic clock, to the microsecond (as Node and the
+        // browsers give it). Without it a script that times itself falls back to Date.now, whose milliseconds are whole: a latency
+        // made of sub-millisecond steps (Octane's SplayLatency) is then measured in steps of 0 or 1 ms. A host (Solar) has its own.
+        if (engine_->get_global_property("performance").is_undefined()) {
+            static const auto start = std::chrono::steady_clock::now();
+            auto perf = ObjectFactory::create_object();
+            auto now_fn = ObjectFactory::create_native_function("now",
+                [](Context&, std::span<const Value>, Value) -> Value {
+                    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+                    return Value(static_cast<double>(us) / 1000.0);
+                }, 0);
+            perf->set_property("now", Value(now_fn.release()), PropertyAttributes::BuiltinFunction);
+            engine_->set_global_property("performance", Value(perf.release()));
+        }
     }
     
     bool execute_as_module(const std::string& filename, bool silent = false) {

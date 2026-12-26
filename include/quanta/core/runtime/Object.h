@@ -205,6 +205,8 @@ public:
     static Object* watched_promise_prototype();
     static Object* watched_promise_constructor();
     static void watch_promise_species(Object* promise_ctor, Object* promise_proto);
+    static bool array_species_protector_intact();
+    static void watch_array_species(Object* array_ctor);
     // Same idea for `instanceof`: true while nothing anywhere has its own
     // Symbol.hasInstance, which is what lets `instanceof` skip resolving and
     // calling Function.prototype[Symbol.hasInstance] and run its algorithm
@@ -216,6 +218,8 @@ public:
     // Whether any thread has ever had its protector above broken (it never goes back): what the optimizing tier's inline `instanceof` reads, a word that is
     // the same for every thread where the protector itself is per thread.
     static const bool* has_instance_broken_anywhere_addr();
+    // (The byte after it says whether any thread has ever made a Proxy: set by Proxy's constructor, never cleared.)
+    static void note_proxy_made();
     // Every property write asks whether its target is one a protector watches, and
     // answers from a small bit filter of the watched objects' addresses. Rebuilt
     // from the live realms when one is destroyed, so the dead ones' bits do not pile
@@ -772,6 +776,8 @@ public:
     bool is_dense_with_trailing_holes() const;
 
     bool proto_chain_has_no_indices() const;
+    // Whether some element is kept by number outside the elements (an index far past the others).
+    bool has_sparse_elements() const;
     // Where this thread keeps proto_chain_has_no_indices()'s one-entry memo (the chain's head, the epoch it was asked at, the answer as a byte), for
     // generated code that asks the same question without the call: the optimizing tier's inline Array.prototype.push.
     static void chain_memo_addresses(const void*& head, const void*& epoch, const void*& answer);
@@ -902,6 +908,10 @@ public:
     // The elements of an array that has just been made with room for them (ObjectFactory::create_array_with_room, then set_length and reserve_elements of the
     // same count): all `count` of them at once, with the length and the element count moved a single time, where store_dense_element does both for each.
     void fill_new_array(const Value* values, uint32_t count);
+    // The in-place half of a splice of a dense array (has_only_dense_elements, so its length is its element count) whose length carries no attribute: `del`
+    // elements from `start` are replaced with the `ins` items, the tail moved once, and the array stays known dense. The caller has checked, for growth,
+    // that the array may grow (extensible, no index on its prototype chain). Returns false, having touched nothing, when the array is not such an array.
+    bool splice_dense(uint32_t start, uint32_t del, const Value* items, uint32_t ins);
     // Room for `count` elements without giving any of them a value, for a
     // caller about to append that many one at a time.
     void reserve_elements(uint32_t count) { ensure_elements_capacity(count); }
@@ -1069,6 +1079,8 @@ public:
     // get_property_descriptor() back to back re-scans the same map for the
     // same key with no mutation in between.
     PropertyDescriptor* find_descriptor_override(const std::string& key) const;
+    // The version of this object's descriptor map (0: it has none), which moves whenever a key is added to it.
+    uint64_t descriptor_map_version() const;
     // A new plain data property on a dictionary-mode ordinary object that nothing on its (ordinary) prototype chain names: added
     // the way an assignment would add it, with one lookup per object. False, with nothing done, for anything else.
     bool try_add_dictionary_data(const std::string& key, const Value& value);
@@ -1111,7 +1123,7 @@ public:
         note_shape_facts();
         for (uint32_t i = 0; i < n; i++) *shape_slot_ptr(i) = Value();
     }
-    [[gnu::always_inline]] void add_shape_property_cached(const std::string&, const Value& value, Shape* to_shape) {
+    [[gnu::always_inline]] void add_shape_property_cached(std::string_view, const Value& value, Shape* to_shape) {      // (the key only names the call: a literal makes no string)
         shape_ = to_shape;
         note_shape_facts();
         const uint32_t new_count = to_shape->slot_count();
@@ -1456,6 +1468,7 @@ public:
         for (uint8_t i = 0; i < from.inline_count_; i++) inline_[i] = from.inline_[i];
         inline_count_ = from.inline_count_;
         for (int i = 0; i < 2; i++) key_bits_[i] = from.key_bits_[i];
+        version_ = ++s_version_tick;
     }
     PropertyDescriptor& inline_at(size_t i) { return inline_[i].desc; }
     // Two bits of 128 from the length and three of the bytes (the ends and the middle): a map of a prototype or a global, with dozens of keys, had all
@@ -1514,6 +1527,7 @@ public:
     PropertyDescriptor& operator[](const std::string& key) {
         if (PropertyDescriptor* existing = find(key)) return *existing;
         note_key(key);
+        version_ = ++s_version_tick;
         if (!overflow_ && inline_count_ < kInlineCapacity) {
             inline_[inline_count_].key = AtomTable::intern(key);
             return inline_[inline_count_++].desc;
@@ -1579,7 +1593,10 @@ public:
     void clear() {
         inline_count_ = 0;
         overflow_.reset();
+        version_ = ++s_version_tick;
     }
+    // Moves (to a value no map of the thread has had) whenever a key is added: what a site learned about the keys this map lacks holds while it stands.
+    uint32_t version() const { return version_; }
 
     // Plain accessors for Object::trace's GC-hot loop -- a direct span +
     // overflow-map walk, no lambda/callback indirection in that path.
@@ -1605,6 +1622,8 @@ private:
     };
     std::array<Entry, kInlineCapacity> inline_;
     uint8_t inline_count_ = 0;
+    uint32_t version_ = ++s_version_tick;      // (in the padding after the count)
+    static inline thread_local uint32_t s_version_tick = 0;
     std::unique_ptr<OverflowMap> overflow_;
     uint64_t key_bits_[2] = {};
 };
@@ -1719,6 +1738,11 @@ inline bool Object::holds_few() const {
 inline HybridDescriptorMap* Object::descriptors() const {
     RareExtras* e = peek_extras();
     return e ? e->descriptors.get() : nullptr;
+}
+
+inline uint64_t Object::descriptor_map_version() const {
+    const HybridDescriptorMap* d = descriptors();
+    return d ? (static_cast<uint64_t>(d->version()) << 1) | 1 : 0;
 }
 
 inline PropertyDescriptor* Object::find_descriptor_override(const std::string& key) const {
@@ -2076,6 +2100,7 @@ public:
     static Function* make_plain_closure(class Context& ctx, const struct ClosureTemplate& tpl, class Environment* env,
                                         bool ctx_is_borrowed, const Value* inlined_this = nullptr);
     static bool maker_has_private_brands();
+    static Function* make_self_named_closure(class Context& ctx, const struct ClosureTemplate& tpl, class Environment* env, bool ctx_is_borrowed);
     static Function* make_plain_arrow(class Context& ctx, const struct ClosureTemplate& tpl, class Environment* env, bool ctx_is_borrowed,
                                       const Value* inlined_this);
     // Whether any function has been given private names: until one has, no closure can inherit them from its maker.

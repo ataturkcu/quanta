@@ -136,9 +136,10 @@ public:
     // input and groups properties and their descriptors -- was the whole cost
     // of a replace. Same reasoning as test(), which was split off for it.
     // Only for a global, non-sticky pattern; the caller decides whether the
-    // replacement can be taken literally.
+    // replacement can be taken literally. `first_only`: a non-global, non-sticky pattern instead, replaced at its first match from the start.
+    // `out_units`, when given, is told the result's length in UTF-16 units (counted from the pieces, with no walk of the result).
     bool replace_all_literal(const std::string& str, const std::string& replacement,
-                             std::string& out, const String* cell = nullptr);
+                             std::string& out, const String* cell = nullptr, size_t* out_units = nullptr, bool first_only = false);
     // What String.prototype.split(regexp) produces, with the pattern searched for rather than tried at every index
     // (the same pieces: the spec's sticky attempts at q = p, p+1, ... find the leftmost match from p, which is what a
     // search from p returns). `lim` caps the number of elements. False, with nothing to use, when the pattern is not

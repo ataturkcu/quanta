@@ -6,6 +6,8 @@
 #include "quanta/core/engine/builtins/ObjectBuiltin.h"
 #include <span>
 #include "quanta/core/runtime/BigInt.h"
+#include "quanta/core/runtime/ShapeCaches.h"
+#include "quanta/core/gc/Collector.h"
 #include "quanta/core/engine/Context.h"
 #include "quanta/core/engine/Engine.h"
 #include "quanta/parser/Parser.h"
@@ -21,6 +23,25 @@
 #include "quanta/parser/AST.h"
 
 namespace Quanta {
+
+namespace {
+// Object.keys' strings for the shapes it was last asked about (see its use).
+struct KeysCache {
+    static constexpr size_t kSlots = 64;
+    Shape* shapes[kSlots] = {};
+    std::vector<Value> arrays{kSlots};
+    KeysCache() { Collector::push_value_vector(&arrays); }
+    ~KeysCache() { Collector::pop_value_vector(&arrays); }
+};
+KeysCache& object_keys_cache() {
+    static thread_local KeysCache cache;
+    static thread_local const bool registered = ShapeCaches::on_forget([] {
+        for (size_t i = 0; i < KeysCache::kSlots; i++) { cache.shapes[i] = nullptr; cache.arrays[i] = Value(); }
+    });
+    (void)registered;
+    return cache;
+}
+}  // namespace
 
 static Value from_prop_key(const std::string& key) {
     if (Symbol::is_symbol_key(key)) {
@@ -344,6 +365,27 @@ void register_object_builtins(Context& ctx) {
                 static_cast<Object*>(args[0].as_function()) :
                 args[0].as_object();
 
+            // The keys of an object that for_each_own_enumerable_fast answers for depend on its shape alone (its for-in key list is remembered
+            // the same way): the strings made for a shape are kept, in an array no script sees, and copied into each new result. Forgotten at a
+            // major collection, as the shapes may go then.
+            KeysCache& keys_cache = object_keys_cache();
+            Shape* const cache_shape = obj->for_in_cache_shape();
+            const size_t cache_slot = (reinterpret_cast<uintptr_t>(cache_shape) >> 4) & (KeysCache::kSlots - 1);
+            if (cache_shape && keys_cache.shapes[cache_slot] == cache_shape && keys_cache.arrays[cache_slot].is_object()) {
+                const Object* kept = keys_cache.arrays[cache_slot].as_object();
+                const uint32_t n = static_cast<uint32_t>(kept->element_count());
+                auto copy = ObjectFactory::create_array_with_room(n);
+                Engine::fixup_new_array_realm(copy.get(), home_ctx);
+                if (n) {
+                    Value names[Shape::kMaxSlots];
+                    for (uint32_t i = 0; i < n; i++) names[i] = kept->get_element_unchecked(i);
+                    copy->set_length(n);
+                    copy->reserve_elements(n);
+                    copy->fill_new_array(names, n);
+                }
+                return Value(copy.release());
+            }
+
             // Insertion order and enumerability both come straight off the
             // shape here, so no descriptor is built and no key string is
             // copied on the way to the result. Bounded by Shape's slot cap,
@@ -357,11 +399,24 @@ void register_object_builtins(Context& ctx) {
                             if (fast_n < Shape::kMaxSlots) fast_names[fast_n++] = &k;
                             else overflow = true;
                         }) && !overflow) {
-                    auto fast_array = ObjectFactory::create_array(fast_n);
+                    // The array, new, is filled in one go (no write barrier or density question for each key).
+                    auto fast_array = ObjectFactory::create_array_with_room(fast_n);
                     Engine::fixup_new_array_realm(fast_array.get(), home_ctx);
-                    fast_array->reserve_dense_elements(fast_n);
-                    for (uint32_t i = 0; i < fast_n; i++) {
-                        fast_array->set_element(i, Value(*fast_names[i]));
+                    if (fast_n) {
+                        Value names[Shape::kMaxSlots];
+                        for (uint32_t i = 0; i < fast_n; i++) names[i] = Value(*fast_names[i]);
+                        fast_array->set_length(fast_n);
+                        fast_array->reserve_elements(fast_n);
+                        fast_array->fill_new_array(names, fast_n);
+                        if (cache_shape) {
+                            // (the kept copy: the result is the script's to change)
+                            auto kept = ObjectFactory::create_array_with_room(fast_n);
+                            kept->set_length(fast_n);
+                            kept->reserve_elements(fast_n);
+                            kept->fill_new_array(names, fast_n);
+                            keys_cache.shapes[cache_slot] = cache_shape;
+                            keys_cache.arrays[cache_slot] = Value(kept.release());
+                        }
                     }
                     return Value(fast_array.release());
                 }
@@ -1993,6 +2048,9 @@ void register_object_builtins(Context& ctx) {
     // argument coercion and throwing, never stored.
     proto_valueOf_fn->mark_native_context_safe();
 
+    // (Their intrinsic numbers let the interpreter know a plain object's conversion to a primitive without calling them: see binary_slow.)
+    proto_toString_fn->set_intrinsic(5);
+    proto_valueOf_fn->set_intrinsic(6);
     object_prototype->set_property("toString", Value(proto_toString_fn.release()), PropertyAttributes::BuiltinFunction);
     object_prototype->set_property("valueOf", Value(proto_valueOf_fn.release()), PropertyAttributes::BuiltinFunction);
     object_prototype->set_property("hasOwnProperty", Value(proto_hasOwnProperty_fn.release()), PropertyAttributes::BuiltinFunction);

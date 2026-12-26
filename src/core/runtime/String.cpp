@@ -493,8 +493,8 @@ String* String::make_flat_parts(const char* a, size_t alen, const char* b, size_
         if (alen) std::memcpy(small, a, alen);
         if (blen) std::memcpy(small + alen, b, blen);
         void* mem = String::operator new(sizeof(String), PureTag{});
+        if (ascii) return ::new (mem) String(AsciiTag{}, std::string_view(small, n));
         String* s = ::new (mem) String(std::string_view(small, n));
-        if (ascii) s->ascii_ = 1;
         return s;
     }
     if (sizeof(String) + n + 1 > Heap::kMaxTier1Size) return nullptr;
@@ -527,6 +527,15 @@ String* String::make_flat(const char* bytes, size_t len) {
 String* String::make_flat_string(std::string&& s) {
     if (String* flat = make_flat_parts(s.data(), s.size(), nullptr, 0)) return flat;
     return new String(std::move(s));
+}
+
+String* String::make_flat_known(std::string&& s, size_t units, bool ascii) {
+    String* r = make_flat_parts(s.data(), s.size(), nullptr, 0, ascii);
+    if (!r) r = new String(std::move(s));
+    if (ascii) r->ascii_ = 1;
+    // (Joining the halves of a surrogate pair, which the constructor may do, leaves the count of UTF-16 units as it was.)
+    if (units < UINT32_MAX) r->utf16_len_ = static_cast<uint32_t>(units);
+    return r;
 }
 
 bool String::jit_layout(JitLayout& out) {
@@ -563,7 +572,19 @@ bool String::jit_layout(JitLayout& out) {
         if (ptr != str.data() || size != str.size()) return false;
     }
     out.data_ptr_off = static_cast<uint32_t>(data_off);
+    static_assert(sizeof(s->utf16_len_) == 4);
+    out.u16len_off = static_cast<uint32_t>(reinterpret_cast<unsigned char*>(&s->utf16_len_) - buf);
     out.data_size_off = static_cast<uint32_t>(data_off + sizeof(char*));
+    // The slice's flags, which share the cons flag's byte (else the slice form is not offered), and its fields.
+    uint32_t slice_off = 0, tail_off = 0;
+    out.slices = probe([](String* s) { s->is_slice_ = true; }, slice_off, out.slice_mask) && probe([](String* s) { s->is_tail_ = true; }, tail_off, out.tail_mask) &&
+                 slice_off == out.cons_off && tail_off == out.cons_off;
+    if (out.slices) {
+        const size_t sl = static_cast<size_t>(reinterpret_cast<unsigned char*>(&s->slice_) - buf);
+        out.slice_parent_off = static_cast<uint32_t>(sl + offsetof(decltype(s->slice_), parent));
+        out.slice_offset_off = static_cast<uint32_t>(sl + offsetof(decltype(s->slice_), offset));
+        out.slice_length_off = static_cast<uint32_t>(sl + offsetof(decltype(s->slice_), length));
+    }
     return true;
 }
 
@@ -617,7 +638,67 @@ String* String::concat_number(String* s, double number, bool number_first) {
     return number_first ? make_concat(num, s) : make_concat(s, num);
 }
 
+String* String::make_flat_parts_n(String* const* parts, size_t n, size_t total, bool ascii) {
+    if (total == 0) return nullptr;
+    if (total <= 15) {
+        char small[16];
+        size_t at = 0;
+        for (size_t i = 0; i < n; i++) { const std::string& d = parts[i]->data_; if (!d.empty()) std::memcpy(small + at, d.data(), d.size()); at += d.size(); }
+        void* mem = String::operator new(sizeof(String), PureTag{});
+        String* s = ::new (mem) String(std::string_view(small, total));
+        if (ascii) s->ascii_ = 1;
+        return s;
+    }
+    if (sizeof(String) + total + 1 > Heap::kMaxTier1Size) return nullptr;
+    // (any text that could hold a surrogate half takes make_concat, which joins pairs across the cuts)
+    if (!ascii)
+        for (size_t i = 0; i < n; i++) { const std::string& d = parts[i]->data_; if (!d.empty() && std::memchr(d.data(), 0xED, d.size())) return nullptr; }
+    const StrLayout layout = detect_std_string_layout();
+    if (layout == StrLayout::None) return nullptr;
+    void* mem = String::operator new(sizeof(String) + total + 1, PureTag{});
+    String* s = ::new (mem) String(InlineTag{}, ascii ? 1 : 0);
+    char* bytes = reinterpret_cast<char*>(mem) + sizeof(String);
+    size_t at = 0;
+    for (size_t i = 0; i < n; i++) { const std::string& d = parts[i]->data_; if (!d.empty()) std::memcpy(bytes + at, d.data(), d.size()); at += d.size(); }
+    bytes[total] = '\0';
+    fill_std_string(layout, static_cast<void*>(&s->data_), bytes, total);
+    return s;
+}
+
+String* String::make_concat_n(String* const* parts, size_t n) {
+    size_t total = 0;
+    bool flat = true;
+    for (size_t i = 0; i < n && flat; i++) {
+        if (parts[i]->is_cons_ || parts[i]->empty()) flat = false;
+        else total += parts[i]->data_.size();
+    }
+    if (flat && total <= CONS_THRESHOLD) {
+        bool all_ascii = true, some_not = false;
+        for (size_t i = 0; i < n; i++) {
+            if (!parts[i]->ascii_) (void)parts[i]->is_ascii();
+            if (parts[i]->ascii_ != 1) all_ascii = false;
+            if (parts[i]->ascii_ == 2) some_not = true;
+        }
+        if (String* s = make_flat_parts_n(parts, n, total, all_ascii)) {
+            if (!all_ascii && some_not) s->ascii_ = 2;
+            return s;
+        }
+    }
+    String* acc = parts[0];
+    for (size_t i = 1; i < n; i++) acc = make_concat(acc, parts[i]);
+    return acc;
+}
+
 String* String::make_concat(String* a, String* b) {
+    // An append to the newest slice of an append buffer (`s += c` in a loop), in place: asked first, in a front that saves nothing for the other cases.
+    if (a && b && a->is_cons_ && a->is_slice_ && !b->is_cons_ && a->slice_.offset == 0 && a->slice_.parent->builder_ &&
+        a->slice_.length == a->slice_.parent->data_.size() && !b->data_.empty() && a->slice_.length != 0 &&
+        static_cast<size_t>(a->slice_.length) + b->data_.size() <= kMaxBytes)
+        if (String* s = builder_append(a, b)) return s;
+    return make_concat_general(a, b);
+}
+
+String* String::make_concat_general(String* a, String* b) {
     if (!a || a->empty()) return b;
     if (!b || b->empty()) return a;
     if (__builtin_expect(a->byte_size() + b->byte_size() > kMaxBytes, 0) && Object::current_context_) {
@@ -773,6 +854,7 @@ struct Cursor {
     size_t units = 0;
     size_t bytes = 0;
     uint64_t used = 0;
+    size_t hits = 0;     // reads answered near this cursor since it was taken (code_unit_at counts them)
 };
 thread_local Cursor g_cursors[kCursorWays];
 thread_local uint64_t g_cursor_tick = 0;
@@ -868,7 +950,10 @@ std::u16string_view String::utf16_units(uint64_t* id) const {
     victim->owner = nullptr;
     if (evicted) evicted->in_side_cache_ = evicted->still_cached_elsewhere();
     victim->owner = this;
-    victim->units = wtf8_to_utf16(s);
+    // Decoded into the way's own buffer: a new one is zero-filled first, all of it, and the way's last subject is usually about this one's size.
+    // (Let go of first when it is far larger than this subject needs.)
+    if (victim->units.capacity() > 2 * s.size() + 4096) std::u16string().swap(victim->units);
+    victim->units.resize(wtf8_decode_into(s, victim->units));
     victim->id = ++g_units_next_id;
     victim->used = ++g_units_tick;
     in_side_cache_ = true;
@@ -978,6 +1063,7 @@ void String::park_utf16(size_t pos, size_t units) const {
         cur->owner = nullptr;
         if (evicted) evicted->in_side_cache_ = evicted->still_cached_elsewhere();
         cur->owner = this;
+        cur->hits = 0;
         in_side_cache_ = true;
         Heap::note_impure(this);
     }
@@ -991,6 +1077,25 @@ int32_t String::code_unit_at(size_t index) const {
     if (is_ascii()) {
         if (index >= s.size()) return -1;
         return static_cast<int32_t>(static_cast<unsigned char>(s[index]));
+    }
+    // A text read unit by unit many times over (a decoder walking binary data with charCodeAt): once the reads near its cursor have cost about what decoding all of
+    // it would, it is decoded once into the side cache of units the regex engine keeps, and read from there. (The units of a builder's buffer are a prefix of what it
+    // holds later: an index past them takes the walk below.)
+    static const bool units_at = [] { const char* e = std::getenv("QUANTA_STR_UNITS_AT"); return !e || e[0] != '0'; }();
+    if (units_at && in_side_cache_ && s.size() >= kUnitsMinBytes && s.size() <= kUnitsMaxBytes) {
+        bool have = false;
+        for (UnitWay& w : g_units) {
+            if (w.owner != this) continue;
+            have = true;
+            w.used = ++g_units_tick;
+            if (index < w.units.size()) return static_cast<int32_t>(w.units[index]);
+            break;
+        }
+        if (!have)
+            if (Cursor* c = find_cursor(this); c && ++c->hits * 64 >= s.size()) {
+                const std::u16string_view u = utf16_units(nullptr);
+                if (index < u.size()) return static_cast<int32_t>(u[index]);
+            }
     }
     size_t pos, units;
     seek_utf16(s, index, pos, units);

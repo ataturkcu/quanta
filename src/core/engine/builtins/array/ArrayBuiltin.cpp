@@ -436,8 +436,19 @@ static Value array_create_or_range_error(Context& ctx, double length, Context* r
     return Value(arr.release());
 }
 
+// The ordinary case of ArraySpeciesCreate: a plain array of the running realm, which is also the method's own, with no "constructor" of its own and neither
+// %Array.prototype%.constructor nor %Array%[Symbol.species] written since the realm made them. The reads would find %Array% and then %Array% itself,
+// whose construct makes the plain array array_create_or_range_error makes.
+static bool species_is_plain_array(Object* original_array, Context* home_ctx) {
+    if (original_array->get_type() != Object::ObjectType::Array || !Object::array_species_protector_intact()) return false;
+    const Realm& realm = current_realm();
+    return original_array->get_prototype() == realm.array_proto && (!home_ctx || home_ctx->realm() == &realm) &&
+           !original_array->has_own_property("constructor");
+}
+
 static Value array_species_create(Context& ctx, Object* original_array, double length, Context* home_ctx) {
     if (length == 0) length = 0; // normalize -0 to +0
+    if (species_is_plain_array(original_array, home_ctx)) return array_create_or_range_error(ctx, length, home_ctx);
     bool is_actual_array = original_array->is_array();
     if (!is_actual_array && original_array->get_type() == Object::ObjectType::Proxy) {
         Object* target = static_cast<Proxy*>(original_array)->get_proxy_target();
@@ -3062,6 +3073,37 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
                 return Value(empty.release());
             }
 
+            // A dense plain array, given numbers (nothing in the steps below can run a script then): what they do comes to a plain array of the
+            // deleted elements and the one move of the tail, without a property read, a keyed write or a length set by name.
+            if ((args.empty() || args[0].is_number()) && (args.size() < 2 || args[1].is_number()) && this_obj->has_only_dense_elements() &&
+                this_obj->has_plain_array_length() && species_is_plain_array(this_obj, home_ctx)) {
+                const double n = static_cast<double>(this_obj->element_count());
+                double st = args.empty() ? 0 : to_integer_or_infinity_throwing(ctx, args[0]);
+                st = st < 0 ? std::max(n + st, 0.0) : std::min(st, n);
+                const double dc = args.empty() ? 0 : args.size() == 1 ? n - st
+                                : std::min(std::max(to_integer_or_infinity_throwing(ctx, args[1]), 0.0), n - st);
+                const uint32_t ic = args.size() > 2 ? static_cast<uint32_t>(args.size() - 2) : 0;
+                constexpr uint32_t kMaxDeleted = 32;
+                if (!ctx.has_exception() && dc <= kMaxDeleted && n + ic - dc <= 4294967295.0 &&
+                    (ic <= dc || (this_obj->is_extensible() && this_obj->proto_chain_has_no_indices()))) {
+                    const uint32_t s = static_cast<uint32_t>(st), d = static_cast<uint32_t>(dc);
+                    auto removed = ObjectFactory::create_array_with_room(d);
+                    // (The allocation is behind: nothing between the reads and the fill can move or collect.)
+                    if (d) {
+                        Value taken[kMaxDeleted];
+                        for (uint32_t k = 0; k < d; k++) taken[k] = this_obj->get_element_unchecked(s + k);
+                        removed->set_length(d);
+                        removed->reserve_elements(d);
+                        removed->fill_new_array(taken, d);
+                    }
+                    Engine::fixup_new_array_realm(removed.get(), home_ctx);
+                    Object* result = removed.release();
+                    if (this_obj->splice_dense(s, d, ic ? args.data() + 2 : nullptr, ic)) return Value(result);
+                    // (Not reached: the array was checked to be what splice_dense takes. The general steps below would still be right.)
+                }
+                if (ctx.has_exception()) return Value();
+            }
+
             double length = array_like_length(ctx, this_obj);
             if (ctx.has_exception()) return Value();
 
@@ -3124,7 +3166,8 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
             // an array of any size. Growing needs push's extra terms because it
             // writes past the end; shrinking only needs the store to be dense.
             const bool splice_grows = item_count > delete_count;
-            if (dense_fast(this_obj) &&
+            // (A length made read-only is left to the keyed steps: they delete what falls off the end before the length write refuses.)
+            if (dense_fast(this_obj) && this_obj->has_plain_array_length() &&
                 length == static_cast<double>(this_obj->element_count()) &&
                 length + item_count - delete_count <= 4294967295.0 &&
                 (!splice_grows ||
@@ -3377,6 +3420,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
 
     if (function_prototype) array_constructor->initialize_prototype(function_prototype);
     all_array_intrinsics().insert(array_constructor.get());
+    Object::watch_array_species(array_constructor.get());
     ctx.register_built_in_object("Array", array_constructor.release());
 }
 

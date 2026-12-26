@@ -1390,6 +1390,9 @@ void register_string_builtins(Context& ctx) {
                     sized->set_length(pieces);
                     sized->reserve_elements(pieces);
                     sized->fill_new_array(cuts, pieces);
+                    // (The empty array made above is left to the collector: freeing a cell by hand closes the allocation buffer of its block, and
+                    // the next allocation opens another.)
+                    (void)result_array.release();
                     return Value(sized.release());
                 }
                 while (idx < lim && (found = str.find(sep_str, start)) != std::string::npos) {
