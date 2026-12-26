@@ -748,8 +748,14 @@ void register_regexp_builtins(Context& ctx) {
                     // EscapeRegExpPattern: escape '/' and line terminators so the result
                     // round-trips through a regex literal.
                     std::string escaped;
+                    bool in_class = false;   // (a '/' between '[' and ']' ends no literal: it stays as it is)
                     for (size_t i = 0; i < s.size(); i++) {
-                        if (s[i] == '/' && (i == 0 || s[i-1] != '\\')) { escaped += "\\/"; continue; }
+                        if (s[i] == '\\' && i + 1 < s.size() && s[i+1] != '\n' && s[i+1] != '\r' && static_cast<unsigned char>(s[i+1]) != 0xE2) {
+                            escaped += s[i]; escaped += s[++i]; continue;
+                        }
+                        if (s[i] == '[') in_class = true;
+                        else if (s[i] == ']') in_class = false;
+                        if (s[i] == '/' && !in_class) { escaped += "\\/"; continue; }
                         if (s[i] == '\n') { escaped += "\\n"; continue; }
                         if (s[i] == '\r') { escaped += "\\r"; continue; }
                         if ((unsigned char)s[i] == 0xE2 && i + 2 < s.size() &&

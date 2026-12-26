@@ -13881,7 +13881,7 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::EqTag: case K::NeTag: {
 #ifndef QUANTA_JIT_ARCH_A64
-        if (!(n.aux & 3) && config().eq_tag_lean) {
+        if (!(n.aux & 7) && config().eq_tag_lean) {   // (4: `===` of an atom, which compares bytes below)
             // The same bits or not: a constant undefined is compared from memory (JitRt::tag_floor holds its bits), and the answer is set in its own register
             // when that is neither operand.
             const Node& bn = g_.n[n.b];
