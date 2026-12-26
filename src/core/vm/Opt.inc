@@ -497,6 +497,7 @@ struct Config {
     bool global_const = true;         // QUANTA_OPT_GLOBAL_CONST=0: a global on the object that nothing has changed is read from its slot instead of being the value it holds (Object::fold_global_slot)
     bool const_props = true;          // QUANTA_OPT_CONST_PROPS=0: an own property of an object the unit knows (a global function's static) is read from its slot instead of being the value it holds
     bool global_store_split = true;   // QUANTA_OPT_GLOBAL_STORE_SPLIT=0: a global on the object written through its cache entry (else as LdaLookup's split reads)
+    bool callee_shared_global = true; // QUANTA_OPT_CALLEE_SHARED_GLOBAL=0: an inlined callee's global read finds its slot through its closure's own entry only, not the chunk's shared one
     bool global_split = true;         // QUANTA_OPT_GLOBAL_SPLIT=0: a global on the object read through its cache entry, instead of guards a region shares and a slot read
     bool mod_int = true;              // QUANTA_OPT_MOD_INT=0: a remainder of int32 values by a positive constant stays a double remainder
     bool poly_sets_miss = true;       // QUANTA_OPT_POLY_SETS_MISS=0: only a polymorphic read that leaves for any other shape vouches for the next one
@@ -807,6 +808,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_MAXSTEPS")) c.max_step_percent = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_ENV_STORE")) c.soft_env_store = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_GLOBAL_SPLIT")) c.global_split = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_CALLEE_SHARED_GLOBAL")) c.callee_shared_global = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_GLOBAL_STORE_SPLIT")) c.global_store_split = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_GLOBAL_CONST")) c.global_const = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SHADOW_PATCH")) c.shadow_patch = e[0] != '0';
@@ -1497,6 +1499,18 @@ private:
     bool loose_only_ = false;       // this `==` takes only the speculation on objects (its speculation on numbers failed): see TestEq
     bool generic_op(const Insn& in);
     bool avoided(uint32_t pc) const { return avoid_ && avoid_->pcs.count(pc); }
+    // Whether the chunk's shared entry for name nidx (what every closure of the chunk finds: a name on the global object) gives a slot of the global object that the
+    // global split can guard and read, for an inlined callee whose own closure entry is not filled (see LdaLookup).
+    bool callee_shared_global_ok(uint32_t nidx) {
+        if (!config().callee_shared_global || !config().global_split || (avoid_ && avoid_->no_global_split)) return false;
+        const BytecodeChunk& c = *F().chunk;
+        if (!c.uses_lookup_cache || c.dynamic_scope || nidx >= c.lookup_cache.size() || nidx >= c.names.size()) return false;
+        const BytecodeChunk::LookupCacheEntry& sh = c.lookup_cache.data()[nidx];
+        if (sh.shadow_epoch != Environment::binding_shadow_epoch() || !sh.obj_shape() || !sh.env) return false;
+        Object* bo = sh.env->get_binding_object();
+        return bo && bo->get_shape() == sh.obj_shape() && sh.descriptor_epoch == Object::descriptor_epoch() && bo->get_shape_slot_unchecked(sh.obj_slot_index) &&
+               bo->get_type() != Object::ObjectType::Function;
+    }
     bool soft() const { return avoid_ && avoid_->soft; }
     // Cautious about numbers: no int32 speculation. A chunk made cautious by its element or lookup guards alone keeps it (QUANTA_OPT_SOFT_SPLIT=0: any cautious unit).
     bool soft_num() const { return avoid_ && avoid_->soft && (!config().soft_split || avoid_->soft_num); }
@@ -2342,6 +2356,9 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             return true;
         }
     }
+    // (A callee's global read whose closure entry was empty when the last build ran: the chunk's shared entry gives the global's slot now, and the read is compiled
+    // as a guarded slot of the global object, which needs no entry of the closure's.)
+    const bool shared_global_here = generic_here && (op == Op::LdaLookup || op == Op::LdaLookupStar) && callee_shared_global_ok(u16(pc + 1));
     // `obj[k] = v` with no element store to speculate on (a string key seen, or the speculation failed) goes through the runtime store, which assumes nothing.
     const bool can_generic_set = op == Op::SetKeyed && (config().rt_mask & 8) && !F().ctor && !F().mixed_strict && F().chunk->ic_feedback && u16(pc + 3) < F().chunk->ic_feedback->keyed_feedback.size();
     bool generic_keyed_set = false;
@@ -2355,7 +2372,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
     loose_only_ = (op == Op::TestEq || op == Op::TestNe) && config().loose_obj_eq && ((cf_ == 0 && avoided(pc)) || generic_here) &&
                   !(avoid_ && avoid_->loose_failed.count({F().chunk, pc}));
     if (cf_ == 0 && avoided(pc) && !plain_site && !typed_site && !generic_keyed_set && !loose_only_) { if (config().log) std::fprintf(stderr, "[opt] pc %u avoided\n", pc); return false; }
-    if (generic_here && !plain_site && !generic_keyed_set && !loose_only_) { if (config().log) std::fprintf(stderr, "[opt] callee pc %u made generic\n", pc); return false; }
+    if (generic_here && !plain_site && !generic_keyed_set && !loose_only_ && !shared_global_here) { if (config().log) std::fprintf(stderr, "[opt] callee pc %u made generic\n", pc); return false; }
     auto reg = [&](uint32_t at) -> uint32_t { return F().var_base + code[at]; };
     auto ok_reg = [&](uint32_t r) { return r < F().acc_var; };
     // Looks at a node and lets go of it before anything is emitted (emitting can move g_.n).
@@ -2884,6 +2901,8 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         } else if (const BytecodeChunk::LookupCacheEntry* sh = F().chunk->uses_lookup_cache && !F().chunk->dynamic_scope ? &F().chunk->lookup_cache.data()[nidx] : nullptr;
                    root && sh && sh->shadow_epoch == cur_epoch && (sh->dict_desc() || sh->obj_shape())) {
             form = sh->dict_desc() ? 2 : 1;
+        } else if (!root && callee_shared_global_ok(nidx)) {
+            form = 1;          // (only the global split below takes it: the closure's own entry, which a LoadLookup would read, is still empty)
         }
         // A global that lives in a slot of the global object (the entry, the frame's or the chunk's, says so now): the facts the entry is checked against at run
         // time become guards of their own -- no binding has come to shadow it (the shadow epoch), no descriptor has been defined (the descriptor epoch), the object
@@ -2892,6 +2911,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             const BytecodeChunk::LookupCacheEntry* src = nullptr;
             if (ep->shadow_epoch == cur_epoch && ep->obj_shape()) src = ep;
             else if (root && F().chunk->uses_lookup_cache && !F().chunk->dynamic_scope && F().chunk->lookup_cache.data()[nidx].shadow_epoch == cur_epoch && F().chunk->lookup_cache.data()[nidx].obj_shape()) src = &F().chunk->lookup_cache.data()[nidx];
+            else if (!root && callee_shared_global_ok(nidx)) src = &F().chunk->lookup_cache.data()[nidx];
             Object* bo = src && src->env ? src->env->get_binding_object() : nullptr;
             if (bo && bo->get_shape() == src->obj_shape() && src->descriptor_epoch == Object::descriptor_epoch() && bo->get_shape_slot_unchecked(src->obj_slot_index) &&
                 bo->get_type() != Object::ObjectType::Function) {
@@ -2928,6 +2948,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             }
         }
         const BytecodeChunk::LookupCacheEntry& e = *ep;
+        if (!root && form == 1 && !(ep->shadow_epoch == cur_epoch && ep->obj_shape())) form = 3;
         const int32_t v = guarded(K::LoadLookup, Rep::Tagged, -1, -1, form | (root ? 0x100u : 0u) | (refresh ? 0x200u : 0u),
                                   root ? static_cast<uint64_t>(nidx) * JitLookupLayout::kSize : reinterpret_cast<uint64_t>(&e));
         // The name (an interned pointer): what an entry that went stale is checked again with at run time (a root's is checked through the frame), and what tells
