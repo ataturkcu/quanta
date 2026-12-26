@@ -741,6 +741,7 @@ struct Config {
     bool made_obj_check = true;        // QUANTA_OPT_MADE_OBJ=0: CheckObj of an object the unit has just made checks its tag like any other
     bool poly_newest = false;          // QUANTA_OPT_POLY_NEWEST=1: a polymorphic own read or store tries the shape the site learned last first (off: in the site's order, which the interpreter keeps with the entry that served last at the front, QUANTA_IC_MRU)
     bool poly_first_inline = true;     // QUANTA_OPT_POLY_FIRST=0: every shape of a polymorphic own read in line, one after the other
+    bool dense_null_fault = true;      // QUANTA_OPT_DENSE_NULL_FAULT=0: CheckDense tests the butterfly for null instead of letting the flags' read fault
     bool box_cold = true;              // QUANTA_OPT_BOX_COLD: BoxF64's NaN/infinity case out of line, one compare with memory
     uint32_t inline_depth = 7;         // QUANTA_OPT_DEPTH (6: Richards' handlers call the scheduler's small methods two levels below the call that picks the handler; 7: one more, which takes in the last of those (Richards -3.9%) and Box2D's vector helpers under its solver's calls (Box2D -7.7%))
     // Below the first level of inlining only small callees go in: large bodies nested inside large bodies cost more in code and in guards that fail than the calls they save.
@@ -841,6 +842,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DEEPLEAF")) c.deep_leaf_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_DEPTH")) c.inline_depth = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_BOX_COLD")) c.box_cold = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_DENSE_NULL_FAULT")) c.dense_null_fault = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_POLY_FIRST")) c.poly_first_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_POLY_NEWEST")) c.poly_newest = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MADE_OBJ")) c.made_obj_check = std::atoi(e) != 0;
@@ -17661,8 +17663,16 @@ inline void Emitter::emit_node(int32_t id) {
         a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kArrayType));
         a_.jcc(CC_NE, dl);
         a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
-        a_.test(RDX, RDX);
-        a_.jcc(CC_E, dl);
+#if defined(__linux__) && defined(__x86_64__)
+        if (config().dense_null_fault) {
+            // (An array with no butterfly leaves through the fault of the flags' read: the address below null is one the hardware refuses, jit::fault_handler.)
+            fault_sites_.push_back({static_cast<uint32_t>(a_.size()), &dl});
+        } else
+#endif
+        {
+            a_.test(RDX, RDX);
+            a_.jcc(CC_E, dl);
+        }
         a_.mov_load32(RCX, mem(RDX, -static_cast<int32_t>(sizeof(Value))));
         a_.and32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kDenseVerifiedBit | JitObjectLayout::kExtrasBit));
         a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kDenseVerifiedBit | JitObjectLayout::kExtrasBit));
