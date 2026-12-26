@@ -744,6 +744,7 @@ struct Config {
     bool dense_null_fault = true;      // QUANTA_OPT_DENSE_NULL_FAULT=0: CheckDense tests the butterfly for null instead of letting the flags' read fault
     bool eq_tag_lean = true;           // QUANTA_OPT_EQ_LEAN=0: a same-bits comparison materializes a constant undefined and sets its answer through RAX
     bool this_bindings = true;         // QUANTA_OPT_THIS_BINDINGS=0: value numbering forgets the frame's `this` at any store, as for memory
+    bool elem_bfly = true;             // QUANTA_OPT_ELEM_BFLY=0: value numbering forgets array lengths and elements at any store, as for memory
     bool box_cold = true;              // QUANTA_OPT_BOX_COLD: BoxF64's NaN/infinity case out of line, one compare with memory
     uint32_t inline_depth = 7;         // QUANTA_OPT_DEPTH (6: Richards' handlers call the scheduler's small methods two levels below the call that picks the handler; 7: one more, which takes in the last of those (Richards -3.9%) and Box2D's vector helpers under its solver's calls (Box2D -7.7%))
     // Below the first level of inlining only small callees go in: large bodies nested inside large bodies cost more in code and in guards that fail than the calls they save.
@@ -844,6 +845,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DEEPLEAF")) c.deep_leaf_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_DEPTH")) c.inline_depth = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_BOX_COLD")) c.box_cold = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_ELEM_BFLY")) c.elem_bfly = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_THIS_BINDINGS")) c.this_bindings = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_EQ_LEAN")) c.eq_tag_lean = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_DENSE_NULL_FAULT")) c.dense_null_fault = std::atoi(e) != 0;
@@ -8304,6 +8306,8 @@ inline void Builder::cse() {
         // script), and a butterfly moves only when an object grows (a transition, an element store): see the field and butterfly epochs below.
         if (slot_alias && op == K::LoadSlot) return 7;
         if (slot_alias && op == K::LoadBfly) return 8;
+        // An array's length and its elements change with what moves a butterfly (an element store, a push or pop, what runs script), not with a store to a named slot.
+        if (slot_alias && (op == K::ArrayLen || op == K::LoadElem) && config().elem_bfly) return 8;
         switch (op) {
         case K::ConstTagged: case K::ConstF64: case K::ConstBool: case K::ConstI32:
         case K::CheckNum: case K::BoxF64: case K::BoxBool: case K::ToI32: case K::I32ToF64: case K::U32ToF64:
