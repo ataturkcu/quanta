@@ -134,6 +134,9 @@ struct JitRt {
     // A double's bits doubled (the sign shifted out) are at or above this exactly when its exponent is all ones (a NaN or an infinity): the optimizing
     // tier's boxing check, one unsigned compare with memory.
     uint64_t box_floor = 0xFFE0000000000000ull;
+    // null's bits, for a same-bits comparison with it from memory (Emitter, K::EqTag).
+    static constexpr uint64_t kNullWord = 0x7FF1000000000000ull;
+    uint64_t null_word = kNullWord;
     uint32_t last_origin = 0;          // 1 + the index in the unit's guard_origins of the instruction the failed guard checks for (0: not known)
     uint32_t bail_exit = 0;            // set by an exit into a block the unit left out (T::Bail), read and cleared by opt_unit_exit
     uint64_t cmp_scratch = 0;          // optimizing tier: one word of a string compared inline (Emitter::str_bytes_eq), held while the other is read

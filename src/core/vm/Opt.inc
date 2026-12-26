@@ -742,6 +742,7 @@ struct Config {
     bool poly_newest = false;          // QUANTA_OPT_POLY_NEWEST=1: a polymorphic own read or store tries the shape the site learned last first (off: in the site's order, which the interpreter keeps with the entry that served last at the front, QUANTA_IC_MRU)
     bool poly_first_inline = true;     // QUANTA_OPT_POLY_FIRST=0: every shape of a polymorphic own read in line, one after the other
     bool dense_null_fault = true;      // QUANTA_OPT_DENSE_NULL_FAULT=0: CheckDense tests the butterfly for null instead of letting the flags' read fault
+    bool eq_tag_lean = true;           // QUANTA_OPT_EQ_LEAN=0: a same-bits comparison materializes a constant undefined and sets its answer through RAX
     bool box_cold = true;              // QUANTA_OPT_BOX_COLD: BoxF64's NaN/infinity case out of line, one compare with memory
     uint32_t inline_depth = 7;         // QUANTA_OPT_DEPTH (6: Richards' handlers call the scheduler's small methods two levels below the call that picks the handler; 7: one more, which takes in the last of those (Richards -3.9%) and Box2D's vector helpers under its solver's calls (Box2D -7.7%))
     // Below the first level of inlining only small callees go in: large bodies nested inside large bodies cost more in code and in guards that fail than the calls they save.
@@ -842,6 +843,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DEEPLEAF")) c.deep_leaf_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_DEPTH")) c.inline_depth = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_BOX_COLD")) c.box_cold = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_EQ_LEAN")) c.eq_tag_lean = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_DENSE_NULL_FAULT")) c.dense_null_fault = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_POLY_FIRST")) c.poly_first_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_POLY_NEWEST")) c.poly_newest = std::atoi(e) != 0;
@@ -13679,6 +13681,32 @@ inline void Emitter::emit_node(int32_t id) {
         return;
     }
     case K::EqTag: case K::NeTag: {
+#ifndef QUANTA_JIT_ARCH_A64
+        if (!(n.aux & 3) && config().eq_tag_lean) {
+            // The same bits or not: a constant undefined is compared from memory (JitRt::tag_floor holds its bits), and the answer is set in its own register
+            // when that is neither operand.
+            const Node& bn = g_.n[n.b];
+            const bool is_undef = bn.op == K::ConstTagged && bn.imm == std::bit_cast<uint64_t>(Value());
+            const bool is_null = bn.op == K::ConstTagged && bn.imm == JitRt::kNullWord && std::bit_cast<uint64_t>(Value::null()) == JitRt::kNullWord;
+            const bool mb = (is_undef || is_null) && loc_[n.b].kind != kGpr;
+            const Reg a = use_g(n.a, RAX);
+            const Reg b = mb ? RCX : use_g(n.b, RCX);
+            const Reg d = def_g(id, RDX);
+            const bool own = d != a && (mb || d != b) && d != RCX;
+            if (own) a_.xor32(d, d);
+            if (mb) a_.cmp_load(a, mem(R14, static_cast<int32_t>(is_undef ? offsetof(JitRt, tag_floor) : offsetof(JitRt, null_word))));
+            else a_.cmp(a, b);
+            if (own) {
+                a_.setcc(n.op == K::EqTag ? CC_E : CC_NE, d);
+            } else {
+                a_.mov_imm32(RAX, 0);
+                a_.setcc(n.op == K::EqTag ? CC_E : CC_NE, RAX);
+                if (d != RAX) a_.mov32(d, RAX);
+            }
+            commit_g(id, d);
+            return;
+        }
+#endif
         const Reg a = use_g(n.a, RAX);
         const Reg b = use_g(n.b, RCX);
         const Reg d = def_g(id, RDX);
