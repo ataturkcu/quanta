@@ -12679,7 +12679,7 @@ inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
         a_.mov(R11, o);
         a_.and_imm(R11, static_cast<int32_t>(~static_cast<int64_t>(HeapBlock::kBlockSize - 1)));
         a_.cmp8_mem_imm(mem(R11, static_cast<int32_t>(HeapBlock::jit_any_marked_offset())), 0);
-        a_.jcc(CC_E, back);
+        a_.jcc(CC_E, seen);
     }
     a_.push(t);
     a_.mov(R11, o);
