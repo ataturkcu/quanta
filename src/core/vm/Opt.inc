@@ -738,6 +738,7 @@ struct Config {
     // QUANTA_OPT_POLYDEEP=n: the largest callee of a polymorphic site below the root (deep_insns for a monomorphic one). A call that can go to several functions is
     // the one whose cost is the call itself (Richards' task.run, four handlers of about sixty instructions each called two million times): inlined, it is a few checks.
     uint32_t poly_deep_insns = 100;
+    bool box_cold = true;              // QUANTA_OPT_BOX_COLD: BoxF64's NaN/infinity case out of line, one compare with memory
     uint32_t inline_depth = 6;         // QUANTA_OPT_DEPTH (6: Richards' handlers call the scheduler's small methods two levels below the call that picks the handler)
     // Below the first level of inlining only small callees go in: large bodies nested inside large bodies cost more in code and in guards that fail than the calls they save.
     uint32_t deep_from = 1, deep_insns = 40;       // QUANTA_OPT_DEEPFROM / QUANTA_OPT_DEEPINSNS
@@ -834,6 +835,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DEEPFROM")) c.deep_from = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_DEEPINSNS")) c.deep_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_DEPTH")) c.inline_depth = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_BOX_COLD")) c.box_cold = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RECUR")) c.inline_recursion = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_HOIST")) { c.hoist = e[0] && e[0] != '0'; c.hoist_every = e[0] == '2'; }
         if (const char* e = std::getenv("QUANTA_OPT_ENTRY_ONLY")) c.entry_only = e[0] && e[0] != '0';
@@ -12255,6 +12257,37 @@ inline Label& Emitter::deopt_label(int32_t state) {
 
 // d = the boxed form of the double in `s`. Clobbers RCX.
 inline void Emitter::emit_box_inline(Reg d, Xmm s) {
+#ifndef QUANTA_JIT_ARCH_A64
+    if (config().box_cold && !in_cold_flush_) {
+        // The double's bits are its box unless its exponent is all ones; that case (NaN, the infinities) is out of line.
+        Label& special = new_label();
+        Label& back = new_label();
+        a_.movq_from_xmm(d, s);
+        a_.lea(RCX, mem_idx(d, d, 1));
+        a_.cmp_load(RCX, mem(R14, static_cast<int32_t>(offsetof(JitRt, box_floor))));
+        a_.jcc(CC_AE, special);
+        a_.bind(back);
+        cold_.push_back([this, d, &special, &back]() {
+            Label pinf, ninf;
+            a_.bind(special);
+            a_.mov_imm64(RCX, 0x7FF0000000000000ull);
+            a_.cmp(d, RCX);
+            a_.jcc(CC_E, pinf);
+            a_.mov_imm64(RCX, 0xFFF0000000000000ull);
+            a_.cmp(d, RCX);
+            a_.jcc(CC_E, ninf);
+            a_.mov_imm64(d, 0x7FF8000000000000ull);
+            a_.jmp(back);
+            a_.bind(pinf);
+            a_.mov_imm64(d, 0x7FFB000000000000ull);
+            a_.jmp(back);
+            a_.bind(ninf);
+            a_.mov_imm64(d, 0x7FFA000000000000ull);
+            a_.jmp(back);
+        });
+        return;
+    }
+#endif
     Label ok, pinf, ninf;
     a_.movq_from_xmm(d, s);
     a_.mov(RCX, d);
