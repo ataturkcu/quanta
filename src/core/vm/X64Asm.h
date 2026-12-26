@@ -178,6 +178,9 @@ public:
     void cmp8_mem_imm(Mem m, uint8_t imm) {
         rex_rm(false, RAX, m); byte(0x80); modrm_mem(static_cast<Reg>(7), m); byte(imm);
     }
+    void cmp16_mem_imm(Mem m, uint8_t imm) {                                                 // cmp word [m], imm8 (sign-extended)
+        byte(0x66); rex_rm(false, RAX, m); byte(0x83); modrm_mem(static_cast<Reg>(7), m); byte(imm);
+    }
     void sub32_mem_imm(Mem m, int32_t imm) {                                                 // sub dword [m], imm32
         rex_rm(false, RAX, m); byte(0x81); modrm_mem(static_cast<Reg>(5), m); u32(static_cast<uint32_t>(imm));
     }

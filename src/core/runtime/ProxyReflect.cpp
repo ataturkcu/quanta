@@ -143,6 +143,7 @@ static bool ordinary_set_prototype_of(Object* obj, Object* new_proto) {
 Proxy::Proxy(Object* target, Object* handler)
     : Object(ObjectType::Proxy), target_(target), handler_(handler),
       target_was_callable_(target_callable(target)) {
+    Object::note_proxy_made();
 }
 
 Function* Proxy::get_trap_method(const char* name) const {

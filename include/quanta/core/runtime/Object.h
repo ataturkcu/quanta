@@ -218,6 +218,8 @@ public:
     // Whether any thread has ever had its protector above broken (it never goes back): what the optimizing tier's inline `instanceof` reads, a word that is
     // the same for every thread where the protector itself is per thread.
     static const bool* has_instance_broken_anywhere_addr();
+    // (The byte after it says whether any thread has ever made a Proxy: set by Proxy's constructor, never cleared.)
+    static void note_proxy_made();
     // Every property write asks whether its target is one a protector watches, and
     // answers from a small bit filter of the watched objects' addresses. Rebuilt
     // from the live realms when one is destroyed, so the dead ones' bits do not pile

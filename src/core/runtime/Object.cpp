@@ -1616,7 +1616,11 @@ namespace {
 // watched one, so another realm's objects simply take the slow path.
 constinit thread_local bool g_array_iterator_intact = true;
 constinit thread_local bool g_has_instance_intact = true;
-std::atomic<bool> g_has_instance_broken_anywhere{false};
+// (Beside it, in the same aligned pair: whether any Proxy was ever made, by any thread. The optimizing tier's inline `instanceof` reads both as one
+// 16-bit word: with neither set, it walks a chain without asking at each object whether it is a proxy, whose [[GetPrototypeOf]] is a trap.)
+struct alignas(2) InstanceofWords { std::atomic<bool> has_instance_broken{false}; std::atomic<bool> proxy_made{false}; };
+InstanceofWords g_instanceof_words;
+std::atomic<bool>& g_has_instance_broken_anywhere = g_instanceof_words.has_instance_broken;
 constinit thread_local uint32_t g_protector_init_depth = 0;   // (inside a realm's setup, which defines Function.prototype[Symbol.hasInstance] itself)
 // Nothing named "return" was written to a realm's return_watch objects since they were found without one.
 constinit thread_local bool g_iter_return_intact = true;
@@ -1817,8 +1821,10 @@ void Object::watch_array_iterator_prototype(Object* proto) {
 bool Object::has_instance_protector_intact() { return g_has_instance_intact; }
 const bool* Object::has_instance_broken_anywhere_addr() {
     static_assert(sizeof(std::atomic<bool>) == 1 && std::atomic<bool>::is_always_lock_free);
-    return reinterpret_cast<const bool*>(&g_has_instance_broken_anywhere);
+    static_assert(offsetof(InstanceofWords, proxy_made) == 1 && sizeof(InstanceofWords) == 2);
+    return reinterpret_cast<const bool*>(&g_instanceof_words.has_instance_broken);
 }
+void Object::note_proxy_made() { if (!g_instanceof_words.proxy_made.load(std::memory_order_relaxed)) g_instanceof_words.proxy_made.store(true, std::memory_order_relaxed); }
 
 bool Object::promise_species_protector_intact() { return current_realm().promise_species_intact; }
 Object* Object::watched_promise_prototype() { return current_realm().watched_promise_proto; }

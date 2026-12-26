@@ -489,6 +489,9 @@ struct Config {
     bool store_forward = true;        // QUANTA_OPT_STORE_FORWARD=0: a read of a slot just stored is made again instead of being the value stored
     bool thread_bools = true;         // QUANTA_OPT_THREAD_BOOLS=0: `if (a || b)` makes the boolean and branches on it, instead of each way going straight to its side
     bool forward_jumps = true;        // QUANTA_OPT_FORWARD_JUMPS=0: a jump to a block that only jumps on goes there first
+    bool push_lean = true;            // QUANTA_OPT_PUSH_LEAN=0: the inline push works the element's address out in three steps and reads the count again
+    bool poly_thread = true;          // QUANTA_OPT_POLY_THREAD=0: a case of a method read by receiver shape goes to the polymorphic call's first test, not past every test it decides
+    bool instanceof_noproxy = true;   // QUANTA_OPT_INSTANCEOF_NOPROXY=0: the inline `instanceof` of a known F asks each object on the chain whether it is a proxy even when none was ever made
     bool keyed_chain = true;          // QUANTA_OPT_KEYED_CHAIN=0: a keyed read the site's own caches miss asks the shared chain cache only through the runtime
     bool poly_branch = true;          // QUANTA_OPT_POLY_BRANCH=0: a method read by receiver shape makes its word, and the callee test after it compares it
     bool thread_same_cond = true;     // QUANTA_OPT_THREAD_SAME=0: a second test of a condition that each way in already decided is made again
@@ -831,6 +834,9 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_THREAD_SAME")) c.thread_same_cond = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_POLY_BRANCH")) c.poly_branch = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_KEYED_CHAIN")) c.keyed_chain = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF_NOPROXY")) c.instanceof_noproxy = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_POLY_THREAD")) c.poly_thread = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_PUSH_LEAN")) c.push_lean = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FORWARD_JUMPS")) c.forward_jumps = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_STORE_FORWARD")) c.store_forward = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_CONST_PROPS")) c.const_props = e[0] != '0';
@@ -14429,12 +14435,20 @@ inline void Emitter::emit_node(int32_t id) {
             if (push) {
                 a_.cmp32_load(RCX, mem(R11, cap_off));
                 a_.jcc(CC_AE, *slow);
-                a_.neg64(RCX);
-                a_.shl_imm(RCX, 3);
-                a_.add(RCX, R11);
-                a_.mov_store(mem(RCX, elem0), v);
-                a_.mov_load32(RCX, mem(R11, len_off));
-                a_.add32_imm(RCX, 1);
+                if (config().push_lean) {
+                    // (The element at the count, addressed off the negated count; the count back and one more.)
+                    a_.neg64(RCX);
+                    a_.mov_store(mem_idx(R11, RCX, 8, elem0), v);
+                    a_.neg64(RCX);
+                    a_.add32_imm(RCX, 1);
+                } else {
+                    a_.neg64(RCX);
+                    a_.shl_imm(RCX, 3);
+                    a_.add(RCX, R11);
+                    a_.mov_store(mem(RCX, elem0), v);
+                    a_.mov_load32(RCX, mem(R11, len_off));
+                    a_.add32_imm(RCX, 1);
+                }
                 a_.mov_store32(mem(R11, len_off), RCX);
                 a_.mov_store32(mem(R11, alen_off), RCX);
                 emit_barrier_check(n.b, RDX, v);
@@ -14456,11 +14470,17 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.mov_store32(mem(R11, len_off), RCX);
                 a_.mov_store32(mem(R11, alen_off), RCX);
                 a_.neg64(RCX);
-                a_.shl_imm(RCX, 3);
-                a_.add(RCX, R11);
-                a_.mov_load(RAX, mem(RCX, elem0));
-                a_.mov_imm64(RDX, std::bit_cast<uint64_t>(Value()));     // (the slot past the end holds nothing alive)
-                a_.mov_store(mem(RCX, elem0), RDX);
+                if (config().push_lean) {
+                    a_.mov_load(RAX, mem_idx(R11, RCX, 8, elem0));
+                    a_.mov_imm64(RDX, std::bit_cast<uint64_t>(Value()));     // (the slot past the end holds nothing alive)
+                    a_.mov_store(mem_idx(R11, RCX, 8, elem0), RDX);
+                } else {
+                    a_.shl_imm(RCX, 3);
+                    a_.add(RCX, R11);
+                    a_.mov_load(RAX, mem(RCX, elem0));
+                    a_.mov_imm64(RDX, std::bit_cast<uint64_t>(Value()));     // (the slot past the end holds nothing alive)
+                    a_.mov_store(mem(RCX, elem0), RDX);
+                }
             }
             a_.jmp(*merge);
             a_.bind(*slow);
@@ -14878,9 +14898,18 @@ inline void Emitter::emit_node(int32_t id) {
                 Label& no = new_label();
                 fast_done = &new_label();
                 const Reg l = use_g(n.a, RAX);
+                // (With no proxy ever made, the walk does not ask each object whether it is one: the flag and Symbol.hasInstance's are one word.)
+                const bool unchecked = config().instanceof_noproxy;
+                Label* checked = unchecked ? &new_label() : nullptr;
+                Label* proxies = unchecked ? &new_label() : nullptr;
                 a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Object::has_instance_broken_anywhere_addr()));
-                a_.cmp8_mem_imm(mem(R11), 0);
-                a_.jcc(CC_NE, slow);
+                if (unchecked) {
+                    a_.cmp16_mem_imm(mem(R11), 0);
+                    a_.jcc(CC_NE, *proxies);
+                } else {
+                    a_.cmp8_mem_imm(mem(R11), 0);
+                    a_.jcc(CC_NE, slow);
+                }
                 a_.mov(RCX, l);
                 a_.shr_imm(RCX, 48);
                 if (config().instanceof_prim) {
@@ -14903,6 +14932,18 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.mov(RDX, l);
                 a_.shl_imm(RDX, 16);
                 a_.shr_imm(RDX, 16);                                                      // obj
+                Label& yes = new_label();
+                if (unchecked) {
+                    Label& walk = new_label();
+                    a_.bind(walk);
+                    a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitObjectLayout::proto())));
+                    a_.and_imm(RDX, -16);
+                    a_.jcc(CC_E, no);
+                    a_.cmp(RDX, R11);
+                    a_.jcc(CC_NE, walk);
+                    a_.jmp(yes);
+                    a_.bind(*checked);
+                }
                 a_.bind(loop);
                 a_.mov_load32(RCX, mem(RDX, static_cast<int32_t>(JitObjectLayout::shape())));
                 a_.and32_imm(RCX, 0x1F);
@@ -14913,11 +14954,31 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.jcc(CC_E, no);
                 a_.cmp(RDX, R11);
                 a_.jcc(CC_NE, loop);
+                a_.bind(yes);
                 if (n.rep == Rep::Bool) a_.mov_imm32(RAX, 1); else a_.mov_imm64(RAX, kTrueBits);
                 a_.jmp(*fast_done);
                 a_.bind(no);
                 if (n.rep == Rep::Bool) a_.mov_imm32(RAX, 0); else a_.mov_imm64(RAX, kFalseBits);
                 a_.jmp(*fast_done);
+                if (unchecked) {
+                    // A proxy has been made somewhere (or Symbol.hasInstance broken): with only the first, the walk that asks; with the second, the runtime.
+                    // (R11 still holds the words' address; RCX the receiver's tag is redone on the way.)
+                    a_.bind(*proxies);
+                    a_.cmp8_mem_imm(mem(R11), 0);
+                    a_.jcc(CC_NE, slow);
+                    a_.mov(RCX, l);
+                    a_.shr_imm(RCX, 48);
+                    a_.cmp32_imm(RCX, kTopObject);
+                    a_.jcc(CC_NE, slow);
+                    a_.mov_imm64(R11, reinterpret_cast<uint64_t>(fv.as_function()));
+                    a_.mov_load(R11, mem(R11, static_cast<int32_t>(JitObjectLayout::function_prototype())));
+                    a_.test(R11, R11);
+                    a_.jcc(CC_E, slow);
+                    a_.mov(RDX, l);
+                    a_.shl_imm(RDX, 16);
+                    a_.shr_imm(RDX, 16);
+                    a_.jmp(*checked);
+                }
                 a_.bind(slow);
             }
         }
@@ -16331,10 +16392,33 @@ inline void Emitter::emit_node(int32_t id) {
                 }
             }
         }
+        // A polymorphic call's tests come one after another (the call block decides its first callee, a block of its own each next one): a block that
+        // does nothing but test this same value against its next callee is decided here too, for each case, and the case goes where the last of them would.
+        auto next_test = [&](int32_t b) -> int32_t {
+            if (!config().poly_thread || b < 0) return -1;
+            const int32_t c = fused_cmp_[b];
+            if (c < 0 || fused_not_[b] >= 0 || g_.n[c].op != K::IsFn || g_.n[c].a != id || g_.b[b].preds.size() != 1 || g_.b[b].term.kind != T::Branch) return -1;
+            for (int32_t x : g_.b[b].nodes) if (!g_.n[x].dead && x != c) return -1;
+            return c;
+        };
         auto case_end = [&](uint8_t k) {
             if (side[0] && (p.kind[k] == 1 || p.kind[k] == 3 || p.kind[k] == 2)) {
                 const bool pass = p.kind[k] != 2 && std::find(pass_bits.begin(), pass_bits.end(), p.value[k]) != pass_bits.end();
-                a_.jmp(*side[pass ? 1 : 0]);
+                Label* to = side[pass ? 1 : 0];
+                if (!pass) {
+                    int32_t b = g_.b[cur_blk_].term.f;
+                    for (int hops = 0; hops < 8; hops++) {
+                        const int32_t c = next_test(b);
+                        std::vector<uint64_t> bits;
+                        if (c < 0 || !isfn_consts(g_.n[c], bits)) break;
+                        const bool hit = p.kind[k] != 2 && std::find(bits.begin(), bits.end(), p.value[k]) != bits.end();
+                        const int32_t nb = hit ? g_.b[b].term.t : g_.b[b].term.f;
+                        to = blk_label_[nb];
+                        if (hit) break;
+                        b = nb;
+                    }
+                }
+                a_.jmp(*to);
             } else {
                 a_.jmp(done);
             }

@@ -196,6 +196,10 @@ public:
         access(1, true, kScratchData, m);
         cmp_imm_to(kScratchData, imm, false);
     }
+    void cmp16_mem_imm(Mem m, uint8_t imm) {
+        access(2, true, kScratchData, m);
+        cmp_imm_to(kScratchData, imm, false);
+    }
     void sub32_mem_imm(Mem m, int32_t imm) {                                  // leaves the flags of the subtraction
         access(4, true, kScratchData, m);
         if (imm >= 0 && imm <= 4095) {
