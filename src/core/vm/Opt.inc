@@ -624,7 +624,10 @@ struct Config {
     bool root_env_store = true;      // a root's store into its own scope chain goes through the scope nodes its loads use (QUANTA_OPT_ROOT_ENV_STORE)
     bool coalesce_groups = true;     // two slots' whole groups of values are joined when none meets another (QUANTA_OPT_COALESCE_GROUPS)
     bool coalesce_slots = true;     // a phi and its input on the stack share a slot where their real lives do not meet (QUANTA_OPT_COALESCE_SLOTS)
-    bool barrier_block = true;      // QUANTA_OPT_BARRIER_BLOCK=0: the inline barrier filter finds a container's mark bit even in a block with no cell marked
+    // QUANTA_OPT_BARRIER_BLOCK=1: the inline barrier filter settles a container in a block with no cell marked without finding its mark bit. Off: with it, optimized
+    // code in Solar crashed on five WPT pages (dom/ranges/Range-set, Range-compareBoundaryPoints, Range-isPointInRange, document-write/iframe_010,
+    // console-log-large-array), every run; without it they pass. Why is not found yet: the runtime's barrier asks the same byte and is not at fault.
+    bool barrier_block = false;
     bool bool_bits = true;          // a bit operation on booleans is an integer operation (QUANTA_OPT_BOOL_BITS)
     bool inline_proto_read = true;  // `F.prototype` of a function with its prototype field set is read inline (QUANTA_OPT_INLINE_PROTO)
     bool forwarder_memo = true;     // `new` of a Class.create forwarder remembers the method it found (QUANTA_OPT_FWD_MEMO)
@@ -12674,12 +12677,12 @@ inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
     a_.cmp32_mem_imm(mem(R11), 0);
     a_.jcc(CC_NE, call);
     // A block none of whose cells is marked (made since the last major cycle, or that it found nothing live in): the container is not marked either, and the
-    // table is told so (the next store into it is settled by the first test).
+    // table is told so (the next store into it is settled by the first test). Off unless QUANTA_OPT_BARRIER_BLOCK=1: see Config::barrier_block.
     if (config().barrier_block) {
         a_.mov(R11, o);
         a_.and_imm(R11, static_cast<int32_t>(~static_cast<int64_t>(HeapBlock::kBlockSize - 1)));
         a_.cmp8_mem_imm(mem(R11, static_cast<int32_t>(HeapBlock::jit_any_marked_offset())), 0);
-        a_.jcc(CC_E, back);
+        a_.jcc(CC_E, seen);
     }
     a_.push(t);
     a_.mov(R11, o);
