@@ -489,6 +489,7 @@ struct Config {
     bool store_forward = true;        // QUANTA_OPT_STORE_FORWARD=0: a read of a slot just stored is made again instead of being the value stored
     bool thread_bools = true;         // QUANTA_OPT_THREAD_BOOLS=0: `if (a || b)` makes the boolean and branches on it, instead of each way going straight to its side
     bool forward_jumps = true;        // QUANTA_OPT_FORWARD_JUMPS=0: a jump to a block that only jumps on goes there first
+    bool keyed_chain = true;          // QUANTA_OPT_KEYED_CHAIN=0: a keyed read the site's own caches miss asks the shared chain cache only through the runtime
     bool poly_branch = true;          // QUANTA_OPT_POLY_BRANCH=0: a method read by receiver shape makes its word, and the callee test after it compares it
     bool thread_same_cond = true;     // QUANTA_OPT_THREAD_SAME=0: a second test of a condition that each way in already decided is made again
     bool implicit_obj = true;         // QUANTA_OPT_IMPLICIT_OBJ=0: an object check before a shape check compares the tag itself, instead of leaving it to the shape check's load (Linux x86-64)
@@ -829,6 +830,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_THREAD_BOOLS")) c.thread_bools = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_THREAD_SAME")) c.thread_same_cond = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_POLY_BRANCH")) c.poly_branch = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_KEYED_CHAIN")) c.keyed_chain = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FORWARD_JUMPS")) c.forward_jumps = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_STORE_FORWARD")) c.store_forward = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_CONST_PROPS")) c.const_props = e[0] != '0';
@@ -10185,6 +10187,12 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
                         keyed_way_learn(d, obj, name, static_cast<uint32_t>(idx));
             Value v;
             if (obj->try_read_own_data_slot(name, v)) return std::bit_cast<uint64_t>(v);
+        }
+        // What the shared cache of reads through computed keys knows for this shape, prototype and key (get_named's chain_probe, which the runtime asks
+        // first for such a read): found by the key's own string hash, with nothing that can run script.
+        if (config().keyed_chain && obj->get_type() == Object::ObjectType::Ordinary) {
+            Value v;
+            if (chain_probe(obj, name, v, ks->hash())) return std::bit_cast<uint64_t>(v);
         }
         // An inherited data property this site has read before under this key (the GetNamed cache get_keyed keeps for it): get_named's prototype entry, its
         // own checks (the receiver's shape and type in one word, its prototype, the chain's epoch, nothing of the receiver's own over the key).

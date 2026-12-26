@@ -1157,21 +1157,38 @@ struct ChainEntry {
     uint64_t desc_epoch = 0;
     uint64_t generation = ~0ull;
     uint32_t slot = 0;
+    uint32_t name_hash = 0;     // (the low half of the name's string hash, String::hash(): the entry is found by it, and the name compared)
     enum Kind : uint8_t { None = 0, Slot = 1, Desc = 2, Absent = 3 } kind = None;
 };
 constexpr size_t kChainEntries = 4096;
+// (Found by the name's string hash, which a string cell keeps, rather than by its interned copy: a read through a computed key asked the intern
+// table, hashing the key again, before it could look -- QUANTA_CHAIN_BY_HASH=0 goes back to that.)
+inline bool chain_by_hash() { static const bool on = [] { const char* e = std::getenv("QUANTA_CHAIN_BY_HASH"); return !e || e[0] != '0'; }(); return on; }
+inline size_t chain_index(const Shape* shape, size_t h, const Object* proto) {
+    return mega_hash(shape, reinterpret_cast<const void*>(static_cast<uintptr_t>(h) << 4), proto, kChainEntries - 1);
+}
 constinit thread_local ChainEntry g_chain[kChainEntries];
 
-inline bool chain_probe(const Object* obj, const std::string& name, Value& out) {
+inline bool chain_probe(const Object* obj, const std::string& name, Value& out, size_t name_hash = 0) {
     if (obj->get_type() != Object::ObjectType::Ordinary) return false;
     Shape* shape = obj->get_shape();
     if (!shape || obj->has_any_descriptor_override() || !mega_name_ok(name)) return false;
-    const std::string* interned = Shape::intern_existing(name);
-    if (!interned) return false;
     Object* const proto = obj->get_prototype_raw();
-    const ChainEntry& e = g_chain[mega_hash(shape, interned, proto, kChainEntries - 1)];
-    if (e.kind == ChainEntry::None || e.shape != shape || e.name != interned || e.proto != proto ||
-        e.generation != Collector::sweep_generation() || e.epoch != Object::proto_epoch()) return false;
+    const ChainEntry* ep;
+    if (chain_by_hash()) {
+        const size_t h = name_hash ? name_hash : std::hash<std::string>{}(name);
+        const ChainEntry& e = g_chain[chain_index(shape, h, proto)];
+        if (e.kind == ChainEntry::None || e.shape != shape || e.name_hash != static_cast<uint32_t>(h) || e.proto != proto || !e.name || *e.name != name) return false;
+        ep = &e;
+    } else {
+        const std::string* interned = Shape::intern_existing(name);
+        if (!interned) return false;
+        const ChainEntry& e = g_chain[mega_hash(shape, interned, proto, kChainEntries - 1)];
+        if (e.kind == ChainEntry::None || e.shape != shape || e.name != interned || e.proto != proto) return false;
+        ep = &e;
+    }
+    const ChainEntry& e = *ep;
+    if (e.generation != Collector::sweep_generation() || e.epoch != Object::proto_epoch()) return false;
     switch (e.kind) {
         case ChainEntry::Slot: {
             const Value* slot = e.holder->get_shape_slot_unchecked(e.slot);
@@ -1196,9 +1213,11 @@ inline void chain_learn(const Object* obj, const std::string& name, ChainEntry::
     if (!shape || obj->has_any_descriptor_override()) return;
     const std::string* interned = Shape::intern(name);
     Object* const proto = obj->get_prototype_raw();
-    ChainEntry& e = g_chain[mega_hash(shape, interned, proto, kChainEntries - 1)];
+    const size_t h = std::hash<std::string>{}(name);
+    ChainEntry& e = g_chain[chain_by_hash() ? chain_index(shape, h, proto) : mega_hash(shape, interned, proto, kChainEntries - 1)];
     e.shape = shape;
     e.name = interned;
+    e.name_hash = static_cast<uint32_t>(h);
     e.proto = proto;
     e.holder = holder;
     e.value_bits = std::bit_cast<uint64_t>(value);
