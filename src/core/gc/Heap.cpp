@@ -487,7 +487,7 @@ void Heap::flush_lab_of(HeapBlock* block) {
         if (used) {
             const uint32_t s = block->index_at(l.start);
             block->commit_run(s, s + static_cast<uint32_t>(used));
-            account_bytes(charged_bytes(static_cast<CellKind>(k), used * cs));
+            account_bytes(charged_bytes(static_cast<CellKind>(k), used * cs, cs));
             l.start = l.top;
             l.start_idx = s + static_cast<uint32_t>(used);
         }
