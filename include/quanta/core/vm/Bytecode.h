@@ -1512,6 +1512,16 @@ struct BytecodeChunk {
     void trace(Visitor& v) const;
     // Forgets the cells the call sites' feedback has learned (see FunctionExecutable::drop_feedback_of).
     void drop_feedback() const;
+
+    // The chunk as its compile left it, for a function of another realm compiled from the same tree: the code, its constants and names,
+    // and the shape of its caches, with nothing a run has learned. `make_executables`: the closures it makes are this realm's own, each
+    // template made again from what it was made from (ClosureTemplate::Remake); without it the templates have no executable, which a copy
+    // kept for later (ScriptUnit::ChunkDonor) wants, as it belongs to no realm. Null where that cannot be done: a constant that is an object
+    // (a tagged template's), which belongs to the realm that compiled it, or a template that cannot be made again. `lookup_cache_at_compile`:
+    // what the compile set uses_lookup_cache to (a run can turn it on).
+    std::unique_ptr<BytecodeChunk> copy_unrun(bool lookup_cache_at_compile, bool make_executables) const;
+    // Whether copy_unrun can copy this chunk.
+    bool copyable() const;
 };
 
 // Human-readable dump for QUANTA_VM_DISASM=1.
