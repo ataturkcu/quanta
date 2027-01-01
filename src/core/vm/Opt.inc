@@ -183,22 +183,72 @@ enum class K : uint8_t {
     ModI,                 // I32 a, I32 b (a positive constant) -> I32: a % b; leaves where the answer would be a negative zero (a negative a, a zero remainder)
 };
 
+// A node's operands past a, b and c (a phi's, one per predecessor; a call's): a pointer, a length and a capacity in 16 bytes where a vector took
+// 24. Most nodes have none. With the fields below ordered so that nothing pads, a node is 80 bytes where it was 96, and the node vector is the
+// largest single thing a build holds (a large unit's runs to hundreds of thousands of nodes, and it was moved whole at each doubling).
+class NodeIns {
+    int32_t* p_ = nullptr;
+    uint32_t n_ = 0, cap_ = 0;
+    void reserve(uint32_t want) {
+        if (want <= cap_) return;
+        uint32_t c = cap_ ? cap_ * 2 : 2;
+        while (c < want) c *= 2;
+        int32_t* q = new int32_t[c];
+        if (n_) std::memcpy(q, p_, sizeof(int32_t) * n_);
+        delete[] p_;
+        p_ = q;
+        cap_ = c;
+    }
+    template <typename It> void set(It first, It last) {
+        n_ = 0;
+        reserve(static_cast<uint32_t>(std::distance(first, last)));
+        for (; first != last; ++first) p_[n_++] = *first;
+    }
+public:
+    NodeIns() = default;
+    NodeIns(const NodeIns& o) { set(o.begin(), o.end()); }
+    NodeIns(NodeIns&& o) noexcept : p_(o.p_), n_(o.n_), cap_(o.cap_) { o.p_ = nullptr; o.n_ = o.cap_ = 0; }
+    NodeIns(std::initializer_list<int32_t> l) { set(l.begin(), l.end()); }
+    ~NodeIns() { delete[] p_; }
+    NodeIns& operator=(const NodeIns& o) { if (this != &o) set(o.begin(), o.end()); return *this; }
+    NodeIns& operator=(NodeIns&& o) noexcept {
+        if (this != &o) { delete[] p_; p_ = o.p_; n_ = o.n_; cap_ = o.cap_; o.p_ = nullptr; o.n_ = o.cap_ = 0; }
+        return *this;
+    }
+    NodeIns& operator=(const std::vector<int32_t>& v) { set(v.begin(), v.end()); return *this; }
+    NodeIns& operator=(std::initializer_list<int32_t> l) { set(l.begin(), l.end()); return *this; }
+    void assign(size_t count, int32_t value) { n_ = 0; reserve(static_cast<uint32_t>(count)); for (size_t i = 0; i < count; i++) p_[n_++] = value; }
+    void push_back(int32_t v) { reserve(n_ + 1); p_[n_++] = v; }
+    void clear() { n_ = 0; }
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+    int32_t& operator[](size_t i) { return p_[i]; }
+    const int32_t& operator[](size_t i) const { return p_[i]; }
+    int32_t* begin() { return p_; }
+    int32_t* end() { return p_ + n_; }
+    const int32_t* begin() const { return p_; }
+    const int32_t* end() const { return p_ + n_; }
+    int32_t& back() { return p_[n_ - 1]; }
+    const int32_t& back() const { return p_[n_ - 1]; }
+};
+
 struct Node {
     K op;
     Rep rep = Rep::None;
+    bool dead = false;
+    bool light = false;       // Step: only the registers the instruction reads were written back, and values stay live across it
     int32_t a = -1, b = -1, c = -1;
     uint32_t aux = 0;        // register index / pc
-    uint64_t imm = 0;
-    uint64_t imm2 = 0;       // CheckFn by executable: the function the site was built with (tested first, as a whole word)
     int32_t state = -1;      // deopt snapshot, for nodes that can deoptimize
     int32_t ofn = -1;        // a guard: the function and pc of the instruction it was emitted for (its state can be an earlier one's)
     uint32_t opc = 0;
     int32_t blk = -1;
-    std::vector<int32_t> ins; // Phi operands (one per predecessor of the block, in order)
     int32_t rlo = INT32_MIN, rhi = INT32_MAX;     // an I32 node's value lies in [rlo, rhi] (compute_ranges); what a check of it need not ask
-    bool dead = false;
-    bool light = false;       // Step: only the registers the instruction reads were written back, and values stay live across it
+    uint64_t imm = 0;
+    uint64_t imm2 = 0;       // CheckFn by executable: the function the site was built with (tested first, as a whole word)
+    NodeIns ins;             // Phi operands (one per predecessor of the block, in order)
 };
+static_assert(sizeof(Node) == 80);
 
 // K::AddI / K::SubI with this imm: the 32-bit result that wraps, with no overflow check (its only reader wanted ToInt32 of the exact sum). (imm is in the value
 // numbering's key: it is never merged with a checked one.)
@@ -8089,7 +8139,7 @@ inline void Builder::fuse_concats() {
                 if (!m.dead && !quiet(m)) break;
             }
             if (!ok || yi >= xi) continue;
-            std::vector<int32_t> ops = y_fused ? y.ins : std::vector<int32_t>{resolve(y.a), resolve(y.b)};
+            std::vector<int32_t> ops = y_fused ? std::vector<int32_t>(y.ins.begin(), y.ins.end()) : std::vector<int32_t>{resolve(y.a), resolve(y.b)};
             ops.push_back(resolve(x.b));
             x.ins = std::move(ops);
             x.a = x.b = x.c = -1;
