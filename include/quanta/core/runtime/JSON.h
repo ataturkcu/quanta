@@ -52,7 +52,9 @@ public:
     // track_source (private overload's flag) is implied by which parse() overload
     // is called: only the one that hands back a SourceMap builds one.
     static Value parse(const std::string& json_string, const ParseOptions& options = ParseOptions());
-    static Value parse(const std::string& json_string, const ParseOptions& options, SourceMap& out_source_map,
+    // The same, on text the caller keeps alive and unchanged until it returns.
+    static Value parse_view(std::string_view json_string, const ParseOptions& options = ParseOptions());
+    static Value parse(std::string_view json_string, const ParseOptions& options, SourceMap& out_source_map,
         std::string& out_root_source);
     static std::string stringify(const Value& value, const StringifyOptions& options = StringifyOptions());
     
@@ -69,7 +71,8 @@ public:
 private:
     class Parser {
     private:
-        std::string json_;
+        // A view: the text outlives the parse (a caller's string, or the argument string cell, which the arguments keep alive), so it is not copied.
+        std::string_view json_;
         size_t position_;
         size_t line_;
         size_t column_;
@@ -90,7 +93,7 @@ private:
         uint64_t parse_id_;
 
     public:
-        Parser(const std::string& json, const ParseOptions& options, bool track_source = false);
+        Parser(std::string_view json, const ParseOptions& options, bool track_source = false);
 
         Value parse();
         const SourceMap& source_map() const { return source_map_; }

@@ -24,11 +24,15 @@ namespace Quanta {
 
 
 Value JSON::parse(const std::string& json_string, const ParseOptions& options) {
+    return parse_view(json_string, options);
+}
+
+Value JSON::parse_view(std::string_view json_string, const ParseOptions& options) {
     Parser parser(json_string, options, /*track_source=*/false);
     return parser.parse();
 }
 
-Value JSON::parse(const std::string& json_string, const ParseOptions& options, SourceMap& out_source_map,
+Value JSON::parse(std::string_view json_string, const ParseOptions& options, SourceMap& out_source_map,
         std::string& out_root_source) {
     Parser parser(json_string, options, /*track_source=*/true);
     Value result = parser.parse();
@@ -157,11 +161,14 @@ Value JSON::js_parse(Context& ctx, std::span<const Value> args, Value receiver, 
                 json_string = args[0].to_string();
             }
         }
-    } else {
+    } else if (!args[0].is_string() || !args[0].as_string()) {
         json_string = args[0].to_string();
     }
+    // A string argument is parsed in place: its cell is kept alive by the arguments and is not written while the parse runs,
+    // and a copy of a large response was as big as the response itself.
+    const std::string& json_text = (args[0].is_string() && args[0].as_string()) ? args[0].as_string()->str() : json_string;
 
-    if (json_string.empty()) {
+    if (json_text.empty()) {
         ctx.throw_syntax_error("Unexpected end of JSON input");
         return Value();
     }
@@ -180,7 +187,7 @@ Value JSON::js_parse(Context& ctx, std::span<const Value> args, Value receiver, 
     try {
         SourceMap source_map;
         std::string root_source;
-        Value result = reviver ? parse(json_string, options, source_map, root_source) : parse(json_string, options);
+        Value result = reviver ? parse(std::string_view(json_text), options, source_map, root_source) : parse_view(json_text, options);
 
         // Apply reviver via InternalizeJSONProperty walk
         if (reviver) {
@@ -313,7 +320,10 @@ Value JSON::js_stringify(Context& ctx, std::span<const Value> args, Value receiv
         std::string result = stringifier.stringify(args[0]);
         if (ctx.has_exception()) return Value();
         if (result.empty() || result == "undefined_sentinel") return Value();
-        return Value(result);
+        // The text is handed to the cell, not copied: a large one was held twice until the copy was made. What the builder
+        // reserved past the end goes back when it is more than an eighth.
+        if (result.size() > 15 && result.capacity() - result.size() > result.size() / 8) result.shrink_to_fit();
+        return Value(String::make_flat_string(std::move(result)));
     } catch (const std::exception& e) {
         std::string m = e.what();
         if (m.rfind("TypeError: ", 0) == 0) m.erase(0, 11);
@@ -332,7 +342,7 @@ std::unique_ptr<Object> JSON::create_json_object() {
 }
 
 
-JSON::Parser::Parser(const std::string& json, const ParseOptions& options, bool track_source)
+JSON::Parser::Parser(std::string_view json, const ParseOptions& options, bool track_source)
     : json_(json), position_(0), line_(1), column_(1), depth_(0), options_(options),
       track_source_(track_source) {
     static thread_local uint64_t parses = 0;
@@ -349,7 +359,7 @@ Value JSON::Parser::parse() {
     size_t start = position_;
     Value result = parse_value();
     if (result.is_number() || result.is_boolean() || result.is_string() || result.is_null()) {
-        root_source_ = json_.substr(start, position_ - start);
+        root_source_ = std::string(json_.substr(start, position_ - start));
     }
 
     skip_whitespace();
@@ -363,7 +373,7 @@ Value JSON::Parser::parse() {
 void JSON::Parser::record_source(Object* parent, const std::string& key, size_t start, const Value& value) {
     if (!track_source_) return;
     if (!(value.is_number() || value.is_boolean() || value.is_string() || value.is_null())) return;
-    source_map_[parent][key] = {json_.substr(start, position_ - start), value};
+    source_map_[parent][key] = {std::string(json_.substr(start, position_ - start)), value};
 }
 
 Value JSON::Parser::parse_value() {
@@ -898,11 +908,11 @@ void JSON::Parser::fail_token() {
     const char token = json_[position_];
     std::string text;
     if (length < 21) {
-        text = "\"" + json_ + "\"";
+        text = "\"" + std::string(json_) + "\"";
     } else {
         const size_t from = position_ > 10 ? position_ - 10 : 0;
         const size_t to = std::min(length, position_ + 10);
-        text = std::string(from > 0 ? "..." : "") + "\"" + json_.substr(from, to - from) + "\"" + std::string(to < length ? "..." : "");
+        text = std::string(from > 0 ? "..." : "") + "\"" + std::string(json_.substr(from, to - from)) + "\"" + std::string(to < length ? "..." : "");
     }
     throw std::runtime_error("Unexpected token '" + std::string(1, token) + "', " + text + " is not valid JSON");
 }
