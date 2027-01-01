@@ -12,6 +12,7 @@
 #include "quanta/core/runtime/Error.h"
 #include "quanta/core/runtime/ProxyReflect.h"
 #include "quanta/core/runtime/String.h"
+#include "quanta/core/gc/Collector.h"
 #include <sstream>
 #include <iomanip>
 #include <cmath>
@@ -334,6 +335,8 @@ std::unique_ptr<Object> JSON::create_json_object() {
 JSON::Parser::Parser(const std::string& json, const ParseOptions& options, bool track_source)
     : json_(json), position_(0), line_(1), column_(1), depth_(0), options_(options),
       track_source_(track_source) {
+    static thread_local uint64_t parses = 0;
+    parse_id_ = ++parses;
 }
 
 Value JSON::Parser::parse() {
@@ -393,7 +396,85 @@ Value JSON::Parser::parse_value() {
     }
 }
 
+namespace {
+// A vector of values the collector roots for as long as it lives: what a parse has read of an object or array and not yet put in one.
+struct RootedValues {
+    std::vector<Value> v;
+    RootedValues() { Collector::push_value_vector(&v); }
+    ~RootedValues() { Collector::pop_value_vector(&v); }
+    RootedValues(const RootedValues&) = delete;
+    RootedValues& operator=(const RootedValues&) = delete;
+};
+// The most named properties a parsed object is given in its own cell, as a literal's would be: past it the object grows as before.
+constexpr uint32_t kJsonInlineSlots = Object::kInlineCtorSlots;
+}
+
+// An object's members are read first and the object made after, with room in its cell for exactly that many, as an object literal's is. Made
+// empty and grown one property at a time, it took a block of its own for its slots once past the few its cell had, with the slack each growth
+// leaves: a parsed record of nine fields came to 234 bytes where the same literal takes 149. (The reviver path that records each value's
+// source text needs the object while it reads, and keeps the old way.)
 Value JSON::Parser::parse_object() {
+    if (track_source_) return parse_object_tracked();
+    if (++depth_ > options_.max_depth) {
+        throw_syntax_error("nesting depth exceeded");
+    }
+
+    advance();
+    skip_whitespace();
+
+    RootedValues values;
+    std::vector<std::string> keys;
+    if (current_char() != '}') {
+        bool first_key = true;
+        while (true) {
+            skip_whitespace();
+            if (current_char() != '"') {
+                fail_at(first_key ? "Expected property name or '}'" : "Expected double-quoted property name");
+            }
+            first_key = false;
+            keys.push_back(parse_string_literal());
+            skip_whitespace();
+            if (current_char() != ':') {
+                fail_at("Expected ':' after property name");
+            }
+            advance();
+            skip_whitespace();
+            values.v.push_back(parse_value());
+
+            skip_whitespace();
+            char ch = current_char();
+            if (ch == '}') {
+                advance();
+                break;
+            } else if (ch == ',') {
+                advance();
+                skip_whitespace();
+                if (current_char() == '}') {
+                    if (options_.allow_trailing_commas) {
+                        advance();
+                        break;
+                    } else {
+                        fail_at("Expected double-quoted property name");
+                    }
+                }
+            } else {
+                fail_at("Expected ',' or '}' after property value");
+            }
+        }
+    } else {
+        advance();
+    }
+
+    const size_t n = keys.size();
+    auto obj = n && n <= kJsonInlineSlots ? ObjectFactory::create_object_with_slots(static_cast<uint32_t>(n)) : ObjectFactory::create_object();
+    Engine::fixup_new_object_realm(obj.get(), options_.context);
+    // (See parse_object_tracked for why this needs no descriptor. A key given twice goes through the same call as the first, in order, as before.)
+    for (size_t i = 0; i < n; i++) obj->create_own_data_property(keys[i], values.v[i]);
+    depth_--;
+    return Value(obj.release());
+}
+
+Value JSON::Parser::parse_object_tracked() {
     if (++depth_ > options_.max_depth) {
         throw_syntax_error("nesting depth exceeded");
     }
@@ -470,7 +551,55 @@ Value JSON::Parser::parse_object() {
     return Value(obj.release());
 }
 
+// Elements the same way: read first, then an array with room in its cell for them (up to the literal's inline limit).
 Value JSON::Parser::parse_array() {
+    if (track_source_) return parse_array_tracked();
+    if (++depth_ > options_.max_depth) {
+        throw_syntax_error("nesting depth exceeded");
+    }
+
+    advance();
+    skip_whitespace();
+
+    RootedValues values;
+    if (current_char() != ']') {
+        while (true) {
+            skip_whitespace();
+            values.v.push_back(parse_value());
+            skip_whitespace();
+            char ch = current_char();
+            if (ch == ']') {
+                advance();
+                break;
+            } else if (ch == ',') {
+                advance();
+                skip_whitespace();
+                if (current_char() == ']') {
+                    if (options_.allow_trailing_commas) {
+                        advance();
+                        break;
+                    } else {
+                        fail_token();
+                    }
+                }
+            } else {
+                fail_at("Expected ',' or ']' after array element");
+            }
+        }
+    } else {
+        advance();
+    }
+
+    const uint32_t n = static_cast<uint32_t>(values.v.size());
+    auto arr = n && n <= ObjectFactory::kInlineArrayMax ? ObjectFactory::create_array_with_room(n) : ObjectFactory::create_array(0);
+    Engine::fixup_new_array_realm(arr.get(), options_.context);
+    for (uint32_t i = 0; i < n; i++) arr->set_element(i, values.v[i]);
+    arr->set_property("length", Value(static_cast<double>(n)));
+    depth_--;
+    return Value(arr.release());
+}
+
+Value JSON::Parser::parse_array_tracked() {
     if (++depth_ > options_.max_depth) {
         throw_syntax_error("nesting depth exceeded");
     }
@@ -524,9 +653,21 @@ Value JSON::Parser::parse_array() {
     return Value(arr.release());
 }
 
+// A short string value that the text gives more than once (a status, a tag, a city, a zip code) is one cell for every place it is given: a
+// parse of a response of records made a cell of its own for each, 48 bytes for a handful of characters. The cache lives as long as the
+// parse, is looked up by the characters, and holds only strings the parse has already put in what it returns, where they are reachable.
+// (A string's identity cannot be observed.)
 Value JSON::Parser::parse_string() {
     std::string str = parse_string_literal();
-    return Value(str);
+    if (str.size() < 2 || str.size() > kStringCacheMaxLen) return Value(str);
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : str) h = (h ^ c) * 1099511628211ull;
+    static thread_local StringCacheEntry cache[kStringCacheSize];
+    StringCacheEntry& e = cache[h & (kStringCacheSize - 1)];
+    if (e.parse == parse_id_ && e.hash == h && e.str->byte_size() == str.size() && e.str->str() == str) return Value(e.str);
+    Value v(str);
+    if (v.is_string()) { e.parse = parse_id_; e.hash = h; e.str = v.as_string(); }
+    return v;
 }
 
 std::string JSON::Parser::parse_string_literal() {
