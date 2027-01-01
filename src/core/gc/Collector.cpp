@@ -2580,9 +2580,11 @@ void Collector::safepoint_slow() {
         const size_t backoff = major_interval() / kMajorIntervalFloor;
         const size_t growth_needed = std::max(live / 100 * growth_percent * backoff, min_growth * std::min<size_t>(backoff, 2));
         // Minors keep up with a program whose garbage dies young: what they leave behind (the heap's cells after the last minor) is what a major would
-        // reclaim from, and while that has grown by less than the live set (and 32 MB) since the last major, the major waits, up to four times the
-        // allocation that would otherwise have asked for it. (A page of a browser that allocates gigabytes over a live set of a few megabytes
-        // ran a major every 64 MB, each marking the same live set.)
+        // reclaim from, and while that has grown by less than the live set (and QUANTA_GC_OLD_MIN_KB, 16 MB) since the last major, the major waits, up
+        // to four times the allocation that would otherwise have asked for it. (A page of a browser that allocates gigabytes over a live set of a few
+        // megabytes ran a major every 64 MB, each marking the same live set. With 32 MB in place of 16, a page whose objects live a little longer than
+        // a minor -- a render loop's trees, an app's models -- kept 32 MB of them dead in the old generation over a live set of 20: 15 to 20% of its
+        // peak, for majors that mark those 20 MB in a few milliseconds.)
         static const bool old_trigger = [] { const char* e = std::getenv("QUANTA_GC_OLD_TRIGGER"); return !e || e[0] != '0'; }();
         const size_t since = Heap::bytes_since_major();
         bool minor_enough = since < growth_needed;
@@ -2592,7 +2594,8 @@ void Collector::safepoint_slow() {
         if (minor_enough && ScriptUnit::collectable_bytes_pending() >= std::max(kEvalUnitsMajor, live / 2)) minor_enough = false;
         if (!minor_enough && old_trigger && !Collector::minors_off_ && g_occupied_after_minor && since < growth_needed * 4) {
             const size_t old_growth = g_occupied_after_minor > live ? g_occupied_after_minor - live : 0;
-            if (old_growth < std::max(live, size_t(32) << 20)) minor_enough = true;
+            static const size_t old_min = [] { const char* e = std::getenv("QUANTA_GC_OLD_MIN_KB"); return (e ? static_cast<size_t>(std::atoi(e)) : size_t(16384)) * 1024; }();
+            if (old_growth < std::max(live, old_min)) minor_enough = true;
         }
         if (!barriers_disabled() && minor_enough && Collector::minors_off_) {
             Heap::clear_gc_request();       // (the allocation goes on counting toward the major)
