@@ -53,4 +53,8 @@
 // Priority 101 so it runs before any allocation that could fix the option.
 __attribute__((constructor(101))) static void quanta_mimalloc_defaults() {
     mi_option_set_default(mi_option_allow_thp, 0);
+    // Free pages back to the system at once rather than after the purge delay (a second, four for an arena's): the memory a build of the
+    // optimizing compiler or a parse let go of otherwise stayed resident for as long as most scripts run. Measured over Octane: peak RSS
+    // -2%, mean -1.4%, scores unchanged (zlib -15%, the compiler's buffers of its large functions). MIMALLOC_PURGE_DELAY still wins.
+    mi_option_set_default(mi_option_purge_delay, 0);
 }
