@@ -176,13 +176,13 @@ bool lean_now() {
     }();
     return (env ? env : g_lean_asked.load(std::memory_order_relaxed)) == 2;
 }
-// The young budget a program starts with, and the least the pacing below brings it to. A program that allocates slowly pays almost nothing for
-// a minor after every few megabytes, and a young generation of 24 MB is then 24 MB of memory held for no speed: Richards ran 2 minors in
-// two seconds and held the whole budget resident throughout. The budget grows toward kGcBudgetFloor as fast as the minors show it pays.
-constexpr size_t kGcBudgetStart = 8 * 1024 * 1024;
+// The least the pacing below (Heap::note_minor_cost) brings the young budget to. A program that allocates slowly pays almost nothing for a
+// minor after every few megabytes, and a young generation of 24 MB is then 24 MB of memory held for no speed: Richards ran 2 minors in two
+// seconds and held the whole budget resident throughout. A program starts with the full budget, and the first minors say whether it pays:
+// starting lower ran the first minors of a program in the middle of its compiles, which they wait for (Box2D -5%).
 constexpr size_t kGcBudgetPacedMin = 4 * 1024 * 1024;
-thread_local size_t g_gc_budget = kGcBudgetStart;
-thread_local size_t g_time_cap = kGcBudgetStart;      // (Heap::note_minor_cost)
+thread_local size_t g_gc_budget = kGcBudgetFloor;
+thread_local size_t g_time_cap = kGcBudgetFloor;      // (Heap::note_minor_cost)
 constexpr size_t kMinorTarget = 100000;
 constexpr size_t kMinorBudgetMin = 8 * 1024 * 1024;
 thread_local size_t g_minor_cap = kGcBudgetCap;      // (Heap::note_minor_marked)
@@ -254,7 +254,13 @@ void Heap::note_minor_cost(uint64_t minor_ns) {
     static thread_local std::chrono::steady_clock::time_point last_end{};
     const auto now = std::chrono::steady_clock::now();
     if (overhead_pct == 0) { g_time_cap = kGcBudgetCap; return; }
-    const uint64_t budget = g_gc_budget ? g_gc_budget : kGcBudgetStart;
+    const uint64_t budget = g_gc_budget ? g_gc_budget : kGcBudgetFloor;
+    // A minor also costs the program afterwards what its own clock does not show: the caches that are good for one sweep generation (the
+    // megamorphic property and call caches, the string caches) start empty after every collection, and code that leans on them (Box2D) ran
+    // 10% slower with three times the minors while the minors themselves took under 1% of its time. Each minor is charged this much on top
+    // (QUANTA_GC_MINOR_HIDDEN_US), so the pacing only shrinks the young generation of a program that allocates slowly next to that.
+    static const uint64_t hidden_ns = [] { const char* e = std::getenv("QUANTA_GC_MINOR_HIDDEN_US"); return (e ? static_cast<uint64_t>(std::atoi(e)) : uint64_t(4000)) * 1000; }();
+    minor_ns += hidden_ns;
     if (last_end.time_since_epoch().count() != 0) {
         const uint64_t mutator_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_end).count());
         // (bytes made per nanosecond of the program's own time, times the minor's cost, over the share the minor may take)
@@ -262,7 +268,8 @@ void Heap::note_minor_cost(uint64_t minor_ns) {
             ? static_cast<double>(minor_ns) * static_cast<double>(budget) * 100.0 / (static_cast<double>(mutator_ns - minor_ns) * static_cast<double>(overhead_pct))
             : static_cast<double>(kGcBudgetCap);
         const double next = (static_cast<double>(g_time_cap) + std::min(want, static_cast<double>(kGcBudgetCap) * 2)) / 2;
-        g_time_cap = static_cast<size_t>(std::clamp(next, static_cast<double>(kGcBudgetPacedMin), static_cast<double>(kGcBudgetCap)));
+        static const size_t paced_min = [] { const char* e = std::getenv("QUANTA_GC_PACED_MIN_KB"); return e ? static_cast<size_t>(std::atoi(e)) * 1024 : kGcBudgetPacedMin; }();
+        g_time_cap = static_cast<size_t>(std::clamp(next, static_cast<double>(paced_min), static_cast<double>(kGcBudgetCap)));
     }
     last_end = now;
 }

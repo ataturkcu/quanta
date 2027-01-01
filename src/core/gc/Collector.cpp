@@ -1192,11 +1192,19 @@ void main_thread_stack_bounds(const char** lo, const char** hi);
 // How much of the stack below the entry a collection is taken to have used.
 constexpr size_t kGcStackClear = 16 * 1024;
 
+// How long collections have waited, since the last minor, for the compile threads to stop reading the heap (the quiesce hook): a cost of
+// collecting as real as the marking, and one only the collector's caller sees (Heap::note_minor_cost counts it).
+thread_local uint64_t g_quiesce_ns = 0;
+
 class GcEntryScope {
 public:
     [[gnu::always_inline]] GcEntryScope() {
         if (g_gc_entry.depth++ != 0) return;
-        if (Collector::quiesce_hook_) Collector::quiesce_hook_();
+        if (Collector::quiesce_hook_) {
+            const auto q0 = std::chrono::steady_clock::now();
+            Collector::quiesce_hook_();
+            g_quiesce_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - q0).count());
+        }
         // A collection reads the blocks' bitmaps: the cells the allocation buffers handed out are written there first.
         Heap::close_all_labs();
         g_gc_entry.sp = reinterpret_cast<const char*>(this);
@@ -1860,7 +1868,10 @@ void run_minor_collection() {
             const size_t seen = v.marked_cells + g_last_cycle.swept_cells;
             Collector::minors_off_ = skip && seen > 50000 && v.marked_cells * 100 >= seen * survive_pct;
         }
-        Heap::note_minor_cost(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - minor_t0).count()));
+        Heap::note_minor_cost(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - minor_t0).count()) + g_quiesce_ns);
+        static const bool qprof = env_flag("QUANTA_GC_PROFILE");
+        if (qprof && g_quiesce_ns) std::fprintf(stderr, "[gc-prof] minor waited %lluus for the compile threads\n", static_cast<unsigned long long>(g_quiesce_ns / 1000));
+        g_quiesce_ns = 0;
         Heap::retune_budget(live_after, g_scanned_words * sizeof(uint64_t));
         v.release_excess_capacity();
     }
