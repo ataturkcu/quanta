@@ -24,6 +24,42 @@ constexpr int32_t kNoRepl = -3;   // a node that has not been replaced by anothe
 
 enum class Rep : uint8_t { None, Tagged, F64, I32, Bool, Ptr };
 
+// A block's definitions by variable (Braun et al.'s currentDef, for one block). It was a vector of one int per variable of the unit, filled with kUnset when the
+// block was made and widened in every block after each inlined callee; a unit with its callees inlined has thousands of variables over thousands of blocks, and a
+// block names a few dozen of them, so that was blocks x variables ints: the largest single part of a large build (TypeScript: tens of megabytes in one graph).
+// An open-addressed table of the variables the block has defined or looked up, empty until the first: what is absent reads as kUnset, as an unfilled entry did.
+class DefMap {
+    struct E { uint32_t k; int32_t v; };     // k: the variable + 1, 0 for an empty entry
+    std::vector<E> t_;
+    uint32_t n_ = 0;
+    static uint32_t hash(uint32_t v) { return (v + 1) * 0x9E3779B1u; }
+    void grow() {
+        std::vector<E> old = std::move(t_);
+        t_.assign(old.empty() ? 8 : old.size() * 2, E{0, 0});
+        n_ = 0;
+        for (const E& e : old) if (e.k) set(e.k - 1, e.v);
+    }
+public:
+    int32_t get(uint32_t v) const {
+        if (t_.empty()) return kUnset;
+        const uint32_t mask = static_cast<uint32_t>(t_.size()) - 1;
+        for (uint32_t i = hash(v) >> 7 & mask;; i = (i + 1) & mask) {
+            const E& e = t_[i];
+            if (e.k == v + 1) return e.v;
+            if (!e.k) return kUnset;
+        }
+    }
+    void set(uint32_t v, int32_t d) {
+        if ((n_ + 1) * 4 > t_.size() * 3) grow();
+        const uint32_t mask = static_cast<uint32_t>(t_.size()) - 1;
+        for (uint32_t i = hash(v) >> 7 & mask;; i = (i + 1) & mask) {
+            E& e = t_[i];
+            if (e.k == v + 1) { e.v = d; return; }
+            if (!e.k) { e.k = v + 1; e.v = d; n_++; return; }
+        }
+    }
+};
+
 // The function a prototype's slot holds now, when it is one (a method): the unit takes it as a constant, under the prototype epoch the inherited read
 // is guarded by already. A store that replaces a function in a prototype's slot moves that epoch (Object::note_slot_store), so the guard is all it needs.
 // Whether the epoch checks can be compiled to no-ops that are patched when an epoch moves (Jit.inc: epoch_moved).
@@ -214,7 +250,7 @@ struct Block {
     std::vector<int32_t> preds, succs;
     std::vector<int32_t> nodes;          // phis first
     Term term;
-    std::vector<int32_t> def;            // per variable at the end of the block (kUnset until looked up)
+    DefMap def;                          // per variable at the end of the block (kUnset until looked up)
     std::vector<std::pair<uint32_t, int32_t>> incomplete;   // (variable, phi) waiting for the block to seal
     bool sealed = false, built = false, reachable = false, loop_header = false, synthetic = false;
     int32_t filled_preds = 0;
@@ -1312,7 +1348,6 @@ private:
     int32_t new_block(uint32_t start, uint32_t end) {
         Block blk;
         blk.start_pc = start; blk.end_pc = end;
-        blk.def.assign(g_.nvars, kUnset);
         g_.b.push_back(std::move(blk));
         return static_cast<int32_t>(g_.b.size() - 1);
     }
@@ -1348,7 +1383,7 @@ private:
     int32_t add_phi_operands(uint32_t v, int32_t phi);
     int32_t try_remove_trivial(int32_t phi);
     void seal(int32_t blk);
-    void write_var(uint32_t v, int32_t blk, int32_t def) { g_.b[blk].def[v] = def; var_writes_++; }
+    void write_var(uint32_t v, int32_t blk, int32_t def) { g_.b[blk].def.set(v, def); var_writes_++; }
     // snapshot_at's last answer, good while no variable has been written since (the same block, function, pc and edge give the same state).
     uint64_t var_writes_ = 0;
     struct LastSnap { int32_t blk = -1, fi = -1, edge = 0, index = -1; uint32_t pc = 0; uint64_t writes = 0; } last_snap_;
@@ -2093,7 +2128,7 @@ inline int32_t Builder::new_phi(uint32_t v, int32_t blk) {
 }
 
 inline int32_t Builder::read_var(uint32_t v, int32_t blk) {
-    const int32_t d = g_.b[blk].def[v];
+    const int32_t d = g_.b[blk].def.get(v);
     if (d != kUnset) return resolve(d);
     return resolve(read_var_recursive(v, blk));
 }
@@ -6161,7 +6196,6 @@ inline bool Builder::build(const std::vector<uint32_t>& entry_pcs, size_t max_in
             for (int32_t x : added) reach[x] = 1;
             for (int32_t x : added) if (is_site(x)) work.push_back(x);
         }
-        for (Block& B : g_.b) B.def.resize(g_.nvars, kUnset);
     }
     reach.resize(g_.b.size(), 0);
     // Exit blocks.
