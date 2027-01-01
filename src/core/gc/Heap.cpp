@@ -176,7 +176,13 @@ bool lean_now() {
     }();
     return (env ? env : g_lean_asked.load(std::memory_order_relaxed)) == 2;
 }
-thread_local size_t g_gc_budget = kGcBudgetFloor;
+// The young budget a program starts with, and the least the pacing below brings it to. A program that allocates slowly pays almost nothing for
+// a minor after every few megabytes, and a young generation of 24 MB is then 24 MB of memory held for no speed: Richards ran 2 minors in
+// two seconds and held the whole budget resident throughout. The budget grows toward kGcBudgetFloor as fast as the minors show it pays.
+constexpr size_t kGcBudgetStart = 8 * 1024 * 1024;
+constexpr size_t kGcBudgetPacedMin = 4 * 1024 * 1024;
+thread_local size_t g_gc_budget = kGcBudgetStart;
+thread_local size_t g_time_cap = kGcBudgetStart;      // (Heap::note_minor_cost)
 constexpr size_t kMinorTarget = 100000;
 constexpr size_t kMinorBudgetMin = 8 * 1024 * 1024;
 thread_local size_t g_minor_cap = kGcBudgetCap;      // (Heap::note_minor_marked)
@@ -234,7 +240,31 @@ void Heap::retune_budget(size_t live_bytes, size_t root_scan_bytes) {
     if (want < (lean_now() ? lean_floor : floor)) want = lean_now() ? lean_floor : floor;
     if (want > cap) want = cap;
     if (want > g_minor_cap) want = g_minor_cap;
+    if (want > g_time_cap) want = g_time_cap;
     g_gc_budget = want;
+}
+
+// What a minor cost against how fast the program allocates: the young budget is the allocation after which a minor costs about a fiftieth
+// of the time the program took to make it (QUANTA_GC_MINOR_OVERHEAD, in percent), between kGcBudgetPacedMin and the ordinary budget. A
+// program whose minors are cheap next to its allocation (Richards, DeltaBlue, RayTrace) keeps a young generation of a few megabytes; one
+// whose minors are dear (EarleyBoyer, a parser) gets the full 24 MB, as before, after its first few minors. QUANTA_GC_MINOR_OVERHEAD=0
+// turns the pacing off.
+void Heap::note_minor_cost(uint64_t minor_ns) {
+    static const uint64_t overhead_pct = [] { const char* e = std::getenv("QUANTA_GC_MINOR_OVERHEAD"); return e ? static_cast<uint64_t>(std::atoi(e)) : uint64_t(2); }();
+    static thread_local std::chrono::steady_clock::time_point last_end{};
+    const auto now = std::chrono::steady_clock::now();
+    if (overhead_pct == 0) { g_time_cap = kGcBudgetCap; return; }
+    const uint64_t budget = g_gc_budget ? g_gc_budget : kGcBudgetStart;
+    if (last_end.time_since_epoch().count() != 0) {
+        const uint64_t mutator_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_end).count());
+        // (bytes made per nanosecond of the program's own time, times the minor's cost, over the share the minor may take)
+        const double want = mutator_ns > minor_ns
+            ? static_cast<double>(minor_ns) * static_cast<double>(budget) * 100.0 / (static_cast<double>(mutator_ns - minor_ns) * static_cast<double>(overhead_pct))
+            : static_cast<double>(kGcBudgetCap);
+        const double next = (static_cast<double>(g_time_cap) + std::min(want, static_cast<double>(kGcBudgetCap) * 2)) / 2;
+        g_time_cap = static_cast<size_t>(std::clamp(next, static_cast<double>(kGcBudgetPacedMin), static_cast<double>(kGcBudgetCap)));
+    }
+    last_end = now;
 }
 
 // A minor's pause is marking what is young and still alive. A program that keeps most of what it makes (a growing tree: Splay) marked 300 thousand cells

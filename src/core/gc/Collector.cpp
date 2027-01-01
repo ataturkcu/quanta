@@ -1668,6 +1668,7 @@ void visit_retired_contexts(MarkVisitor& v) {
 
 Collector::SliceResult run_major_slice(std::chrono::microseconds budget);
 void run_minor_collection() {
+    const auto minor_t0 = std::chrono::steady_clock::now();
     // Minors are off (Collector::minors_off_): the barriers have recorded nothing since, so a minor asked for anyway (the host's collect_minor, a stress mode)
     // would miss the young cells only an old one holds. A whole major instead.
     if (Collector::minors_off_) {
@@ -1859,6 +1860,7 @@ void run_minor_collection() {
             const size_t seen = v.marked_cells + g_last_cycle.swept_cells;
             Collector::minors_off_ = skip && seen > 50000 && v.marked_cells * 100 >= seen * survive_pct;
         }
+        Heap::note_minor_cost(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - minor_t0).count()));
         Heap::retune_budget(live_after, g_scanned_words * sizeof(uint64_t));
         v.release_excess_capacity();
     }
