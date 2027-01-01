@@ -13,6 +13,7 @@
 #include "quanta/core/runtime/ProxyReflect.h"
 #include "quanta/core/runtime/String.h"
 #include "quanta/core/gc/Collector.h"
+#include "quanta/core/gc/Heap.h"
 #include <sstream>
 #include <iomanip>
 #include <cmath>
@@ -345,8 +346,6 @@ std::unique_ptr<Object> JSON::create_json_object() {
 JSON::Parser::Parser(std::string_view json, const ParseOptions& options, bool track_source)
     : json_(json), position_(0), line_(1), column_(1), depth_(0), options_(options),
       track_source_(track_source) {
-    static thread_local uint64_t parses = 0;
-    parse_id_ = ++parses;
 }
 
 Value JSON::Parser::parse() {
@@ -664,9 +663,10 @@ Value JSON::Parser::parse_array_tracked() {
 }
 
 // A short string value that the text gives more than once (a status, a tag, a city, a zip code) is one cell for every place it is given: a
-// parse of a response of records made a cell of its own for each, 48 bytes for a handful of characters. The cache lives as long as the
-// parse, is looked up by the characters, and holds only strings the parse has already put in what it returns, where they are reachable.
-// (A string's identity cannot be observed.)
+// parse of a response of records made a cell of its own for each, 48 bytes for a handful of characters, and so did every parse of a small
+// message that says the same things as the last. The cache is looked up by the characters, and an entry is good until the next collection
+// (Collector::sweep_generation, as the property caches go by): until then the cell it names has not been freed, and a store of it into what a
+// parse returns goes through the barrier like any other. (A string's identity cannot be observed.)
 Value JSON::Parser::parse_string() {
     std::string str = parse_string_literal();
     if (str.size() < 2 || str.size() > kStringCacheMaxLen) return Value(str);
@@ -674,9 +674,12 @@ Value JSON::Parser::parse_string() {
     for (unsigned char c : str) h = (h ^ c) * 1099511628211ull;
     static thread_local StringCacheEntry cache[kStringCacheSize];
     StringCacheEntry& e = cache[h & (kStringCacheSize - 1)];
-    if (e.parse == parse_id_ && e.hash == h && e.str->byte_size() == str.size() && e.str->str() == str) return Value(e.str);
+    const uint64_t gen = Collector::sweep_generation() + 1;      // (+1: an entry never filled holds 0)
+    // (and of the heap that is active: a thread may run several isolates, each with its own, and a cell of one is never put in another's objects)
+    Heap* const heap = Heap::active_or_null();
+    if (e.gen == gen && e.heap == heap && e.hash == h && e.str->byte_size() == str.size() && e.str->str() == str) return Value(e.str);
     Value v(str);
-    if (v.is_string()) { e.parse = parse_id_; e.hash = h; e.str = v.as_string(); }
+    if (v.is_string()) { e.gen = gen; e.heap = heap; e.hash = h; e.str = v.as_string(); }
     return v;
 }
 

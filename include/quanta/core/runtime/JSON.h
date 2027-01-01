@@ -16,6 +16,7 @@
 #include <unordered_map>
 
 namespace Quanta {
+class Heap;
 
 class Context;
 
@@ -85,12 +86,11 @@ private:
         // it with the Parser itself), and building it costs a substr and a map
         // insert per primitive child -- real cost for a call that never wanted it.
         bool track_source_;
-        // parse_string's cache of the short strings this parse has made, by their characters: one table for the thread, whose entries are
-        // good for the parse that made them only (parse_id_), so that a parse neither allocates nor clears one.
+        // parse_string's cache of the short strings parses have made, by their characters: one table for the thread, whose entries are good
+        // until the next collection (gen), so that a parse neither allocates nor clears one.
         static constexpr size_t kStringCacheSize = 512;
         static constexpr size_t kStringCacheMaxLen = 24;
-        struct StringCacheEntry { uint64_t parse = 0; uint64_t hash = 0; String* str = nullptr; };
-        uint64_t parse_id_;
+        struct StringCacheEntry { uint64_t gen = 0; uint64_t hash = 0; String* str = nullptr; Heap* heap = nullptr; };
 
     public:
         Parser(std::string_view json, const ParseOptions& options, bool track_source = false);
