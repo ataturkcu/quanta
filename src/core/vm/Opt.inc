@@ -391,6 +391,15 @@ struct Graph {
     std::vector<int32_t> entries;        // synthetic entry blocks
     std::vector<int32_t> rpo;
     std::vector<int32_t> repl;           // node replacement (forward pointers; may point at kMem)
+    // What the code has been made from and the install does not read (the nodes, the blocks, the passes' tables): let go on the compile thread as
+    // soon as the code is made. A job that is done can wait a long time to be taken (until its function runs again, at its loop or its entry), and
+    // each held a whole graph: tens of megabytes across the jobs of a large program (Box2D, Zlib), for nothing the install wants.
+    void release_bulk() {
+        auto drop = [](auto& v) { std::remove_reference_t<decltype(v)>().swap(v); };
+        drop(n); drop(b); drop(repl); drop(rpo); drop(store_noproto); drop(shape_facts); drop(epoch_extra);
+        drop(polys); drop(proto_polys); drop(set_slots); drop(store_polys); drop(keys); drop(entries); drop(env_exe); drop(ctors);
+        for (Func& f : funcs) { drop(f.insns); drop(f.insn_at); drop(f.block_at); drop(f.live_before); }
+    }
     const char* why = nullptr;
     // Inlining: the arena words and frames the deepest chain of inlined callees needs once a deoptimization
     // rebuilds them, the strictness they were checked against, and the call site whose callee needed a step.
@@ -21219,6 +21228,16 @@ struct CompileJob {
     std::chrono::steady_clock::time_point t0;
     double back_ms = 0;
     bool dispose = false;               // installed: queued only to be freed on the compile thread (compile_dispose)
+    // (slim) What the install reads of the emitter and the graph, taken out when the code was made, after which both were let go (compile_back).
+    bool slim = false;
+    bool leaf = false;
+    uint8_t leaf_regs = 0;
+    std::vector<FaultSiteOut> fsites;
+    std::vector<EpochSiteOut> esites;
+    std::unique_ptr<DeoptTable> deopt;
+    uint32_t native_off = 0, native_slim_off = 0;
+    std::vector<std::tuple<uint32_t, const char*, int32_t>> guard_kinds;
+    std::vector<std::pair<int32_t, uint32_t>> guard_origins;
     CompileJob() = default;
     CompileJob(const CompileJob&) = delete;
     CompileJob& operator=(const CompileJob&) = delete;
@@ -21350,6 +21369,21 @@ inline void compile_back(CompileJob& j) {
         j.em->set_native(j.native ? &j.ninfo : nullptr);
         if (!j.em->emit(j.bytes, j.entries)) j.result = CompileJob::kCodegen;
         else if (!map_code(j.bytes, j.code_mem, j.code_size, j.code_start)) j.code_mem = nullptr;   // (install maps it then)
+        // The emitter and the bulk of the graph go now, with what the install needs taken out first (kept whole where the install logs or dumps).
+        static const bool keep = [] { const char* e = std::getenv("QUANTA_OPT_KEEP_GRAPH"); return e && e[0] == '1'; }();
+        if (j.result == CompileJob::kOk && !keep && !config().log && config().bin_dir.empty()) {
+            j.leaf = config().leaf && leaf_graph(g, j.leaf_regs);
+            j.fsites = j.em->fault_sites();
+            j.esites = j.em->epoch_sites();
+            j.deopt = j.em->take_deopt_table();
+            j.native_off = j.em->native_entry_off();
+            j.native_slim_off = j.em->native_slim_off();
+            j.guard_kinds = std::move(j.em->guard_kinds);
+            j.guard_origins = std::move(j.em->guard_origins);
+            j.em.reset();
+            g.release_bulk();
+            j.slim = true;
+        }
     }
     j.back_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -21380,8 +21414,8 @@ inline bool compile_install(CompileJob& j, JitCode::OptUnit& unit) {
     size_t size = 0;
     uint8_t* start = nullptr;
     // An epoch check compiled to a no-op whose epoch has moved since the build is a jump already.
-    const std::vector<FaultSiteOut> fsites = j.em->fault_sites();
-    std::vector<EpochSiteOut> esites = j.em->epoch_sites();
+    const std::vector<FaultSiteOut> fsites = j.slim ? std::move(j.fsites) : j.em->fault_sites();
+    std::vector<EpochSiteOut> esites = j.slim ? std::move(j.esites) : j.em->epoch_sites();
     // (One pass that keeps the ones that hold: erasing each one that does not, in place, moved the rest of the list down every time.)
     if (!j.code_mem && !map_code(bytes, j.code_mem, j.code_size, j.code_start)) { j.code_mem = nullptr; return false; }
     std::erase_if(esites, [&](const EpochSiteOut& e) {
@@ -21406,7 +21440,7 @@ inline bool compile_install(CompileJob& j, JitCode::OptUnit& unit) {
     }
     g_cfg.opt_live_bytes += size;
     g_cfg.opt_made_bytes += size;
-    unit.deopt = j.em->take_deopt_table();
+    unit.deopt = j.slim ? std::move(j.deopt) : j.em->take_deopt_table();
     unit.rt->deopt = unit.deopt.get();
     unit.rt->poll_word = Heap::poll_word_addr();      // (installed on the thread that runs it)
     unit.mem = mem;
@@ -21414,15 +21448,16 @@ inline bool compile_install(CompileJob& j, JitCode::OptUnit& unit) {
     unit.code_bytes = bytes.size();
     unit.base = start;
     unit.entry = reinterpret_cast<decltype(unit.entry)>(start);
-    if (j.native) { unit.native_off = j.em->native_entry_off(); unit.native_slim_off = j.em->native_slim_off(); }
+    if (j.native) { unit.native_off = j.slim ? j.native_off : j.em->native_entry_off(); unit.native_slim_off = j.slim ? j.native_slim_off : j.em->native_slim_off(); }
     unit.rt->sp_counter = g_cfg.safepoint_reload;
     unit.rt->stress = static_cast<int32_t>(config().stress);
     unit.rt->opt_pc = pc;
     all_rts().push_back(unit.rt.get());
     unit.entries = std::move(entries);
-    unit.leaf = config().leaf && leaf_graph(g, unit.leaf_regs);
-    unit.guards = j.em->guard_kinds;
-    unit.guard_origins = std::move(j.em->guard_origins);
+    if (j.slim) { unit.leaf = j.leaf; if (j.leaf) unit.leaf_regs = j.leaf_regs; }
+    else unit.leaf = config().leaf && leaf_graph(g, unit.leaf_regs);
+    unit.guards = j.slim ? std::move(j.guard_kinds) : j.em->guard_kinds;
+    unit.guard_origins = j.slim ? std::move(j.guard_origins) : std::move(j.em->guard_origins);
     unit.descs = std::move(g.descs);
     unit.natives = std::move(g.natives);
     g_last_thunk_big = g.thunk_big;
