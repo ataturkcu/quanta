@@ -178,11 +178,17 @@ bool lean_now() {
 }
 // The least the pacing below (Heap::note_minor_cost) brings the young budget to. A program that allocates slowly pays almost nothing for a
 // minor after every few megabytes, and a young generation of 24 MB is then 24 MB of memory held for no speed: Richards ran 2 minors in two
-// seconds and held the whole budget resident throughout. A program starts with the full budget, and the first minors say whether it pays:
-// starting lower ran the first minors of a program in the middle of its compiles, which they wait for (Box2D -5%).
+// seconds and held the whole budget resident throughout. A program starts with half the full budget (QUANTA_GC_BUDGET_START_KB), and the
+// first minors say whether more pays: starting at 8 MB ran the first minors of a program in the middle of its compiles, which they wait for
+// (Box2D -3%), and at 24 MB Richards held the whole of it before its first minor came (53 MB peak, 39 MB from 12).
 constexpr size_t kGcBudgetPacedMin = 4 * 1024 * 1024;
-thread_local size_t g_gc_budget = kGcBudgetFloor;
-thread_local size_t g_time_cap = kGcBudgetFloor;      // (Heap::note_minor_cost)
+constexpr size_t kGcBudgetStart = 12 * 1024 * 1024;
+size_t budget_start() {
+    static const size_t v = [] { const char* e = std::getenv("QUANTA_GC_BUDGET_START_KB"); return e ? static_cast<size_t>(std::atoi(e)) * 1024 : kGcBudgetStart; }();
+    return v;
+}
+thread_local size_t g_gc_budget = budget_start();
+thread_local size_t g_time_cap = budget_start();      // (Heap::note_minor_cost)
 constexpr size_t kMinorTarget = 100000;
 constexpr size_t kMinorBudgetMin = 8 * 1024 * 1024;
 thread_local size_t g_minor_cap = kGcBudgetCap;      // (Heap::note_minor_marked)
