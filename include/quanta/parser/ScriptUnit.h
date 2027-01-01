@@ -393,6 +393,19 @@ public:
     const ChunkDonor* chunk_donor(const ASTNode* body);
     void set_chunk_donor(const ASTNode* body, ChunkDonor donor);
 
+    // A unit that only its own functions keep alive: the tree an eval parsed. Such a unit is in a cycle that counting cannot break: the
+    // executables it caches for its literals (executables_) each hold the unit (their borrowed body), so once the eval has returned the unit
+    // and every executable of it stay alive for good, whether or not a function made from them is still alive -- a loop that evals a script
+    // of function declarations kept every tree, body and compiled chunk it ever made (Octane's CodeLoad grew by 130 MB a second).
+    // mark_collectable registers the unit; collect_dead_units, at the end of a major (after its sweep and the release of pins nothing
+    // traced), finds the registered units whose every reference comes from inside the unit -- its executables' references to it, the caches'
+    // and its chunks' templates' references to its executables -- with no executable pinned by a closure, and lets go of the caches, which
+    // brings the whole cycle down. A reference it cannot account for (anything held from outside the unit) keeps the unit, so the test only
+    // ever errs on the side of keeping. `approx_bytes` is what the unit holds, counted toward asking for a major (collectable_bytes_pending).
+    void mark_collectable(size_t approx_bytes);
+    static size_t collect_dead_units();
+    // What the units marked since the last collect_dead_units hold, roughly: the collector asks for a major once it is large.
+    static size_t collectable_bytes_pending();
     // A realm that is going: the executables made for it are let go.
     void drop_realm(uint64_t realm_id) {
         auto drop = [realm_id](auto& map) {
@@ -432,6 +445,7 @@ private:
     std::unordered_set<const ASTNode*> kept_bodies_;
     std::unordered_map<const ASTNode*, ChunkDonor> chunk_donors_;
     mutable uint32_t ref_count_ = 0;
+    int32_t collect_index_ = -1;   // where mark_collectable put it in the thread's list; -1 when it is not there
     bool shared_ = false;
     bool lazy_records_ = false;
     std::string filename_;

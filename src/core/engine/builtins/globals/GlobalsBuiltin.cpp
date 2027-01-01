@@ -768,6 +768,9 @@ void register_global_builtins(Context& ctx) {
                 // The code belongs to the script that asked: left unnamed, its functions took the file of whatever
                 // ran last in the global context, which may be one the embedder hides.
                 program_unit->set_filename(CallStack::instance().script_filename());
+                // Nothing outside keeps the tree once this call returns: its functions do, for as long as any of them lives (a major finds
+                // when none does: ScriptUnit::collect_dead_units). The source times eight is about what its tree and chunks come to.
+                program_unit->mark_collectable(code.size() * 8);
 
                 if (parser.has_errors()) {
                     auto& errors = parser.get_errors();

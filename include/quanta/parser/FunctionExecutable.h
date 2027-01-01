@@ -197,6 +197,7 @@ public:
     // (Where generated code finds the count: the optimizing tier takes a reference for each closure it makes in place.)
     static size_t jit_ref_count_offset() { return offsetof(FunctionExecutable, ref_count_); }
     void unref() const { if (--ref_count_ == 0) delete this; }
+    uint32_t ref_count() const { return ref_count_; }
     // The closures a template makes one after another take no reference each: a dead one would have to be found and destroyed for the count alone, where a cell
     // that owns nothing is freed by its block's bitmap. One reference stands for all of them, taken by the first (pin_for_closures) and given back by the
     // first major collection that traces none (release_unreached_pins, after its sweep; what Function::trace_default reaches is noted here).

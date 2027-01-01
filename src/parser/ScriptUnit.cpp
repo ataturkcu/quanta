@@ -1,5 +1,8 @@
+#include <cstdio>
+#include <cstdlib>
 #include "quanta/parser/ScriptUnit.h"
 #include "quanta/core/gc/Collector.h"
+#include "quanta/core/gc/Heap.h"
 #include "quanta/core/vm/Bytecode.h"
 #include "quanta/core/engine/Realm.h"
 #include "quanta/parser/Parser.h"
@@ -11,7 +14,103 @@ namespace Quanta {
 
 constinit thread_local ScriptUnit* ScriptUnit::building_ = nullptr;
 
-ScriptUnit::~ScriptUnit() = default;
+namespace {
+// The units mark_collectable registered, on the thread that made them (a unit is made and collected on its heap's thread).
+std::vector<ScriptUnit*>& collectable_units() {
+    static thread_local std::vector<ScriptUnit*> units;
+    return units;
+}
+thread_local size_t g_collectable_bytes = 0;
+}
+
+ScriptUnit::~ScriptUnit() {
+    if (collect_index_ >= 0) {
+        auto& units = collectable_units();
+        const size_t i = static_cast<size_t>(collect_index_);
+        if (i < units.size() && units[i] == this) {
+            units[i] = units.back();
+            units[i]->collect_index_ = static_cast<int32_t>(i);
+            units.pop_back();
+        }
+    }
+}
+
+void ScriptUnit::mark_collectable(size_t approx_bytes) {
+    if (collect_index_ >= 0) return;
+    auto& units = collectable_units();
+    collect_index_ = static_cast<int32_t>(units.size());
+    units.push_back(this);
+    g_collectable_bytes += approx_bytes;
+    // (Asked for once each time another share has piled up: the collector decides it is a major, see Collector::safepoint_slow.)
+    static thread_local size_t next_request = 0;
+    const size_t share = std::max<size_t>(size_t(32) << 20, Heap::live_after_major() / 2);
+    if (next_request < share || g_collectable_bytes < share) next_request = share;
+    if (g_collectable_bytes >= next_request) {
+        next_request = g_collectable_bytes + share;
+        Heap::request_gc();
+    }
+}
+
+size_t ScriptUnit::collectable_bytes_pending() { return g_collectable_bytes; }
+
+size_t ScriptUnit::collect_dead_units() {
+    g_collectable_bytes = 0;
+    auto& units = collectable_units();
+    if (units.empty()) return 0;
+    static const bool off = [] { const char* e = std::getenv("QUANTA_KEEP_EVAL_UNITS"); return e && e[0] == '1'; }();
+    if (off) return 0;
+    std::vector<ScriptUnit*> dead;
+    static const bool prof = [] { const char* e = std::getenv("QUANTA_GC_PROFILE"); return e && e[0] == '1'; }();
+    size_t why_pinned = 0, why_refs = 0, why_unit = 0;
+    std::unordered_map<const FunctionExecutable*, uint32_t> internal;
+    std::vector<const FunctionExecutable*> work;
+    for (ScriptUnit* u : units) {
+        if (u->ref_count_ == 0) continue;
+        internal.clear();
+        work.clear();
+        auto add = [&](const FunctionExecutable* e) {
+            if (!e) return;
+            auto [it, fresh] = internal.try_emplace(e, 0);
+            it->second++;
+            if (fresh) work.push_back(e);
+        };
+        for (const auto& kv : u->executables_) add(kv.second.get());
+        for (const auto& kv : u->ctor_executables_) add(kv.second.get());
+        // The executables' own chunks make closures of the unit's inner literals: each template is a reference from inside.
+        for (size_t i = 0; i < work.size(); i++) {
+            const FunctionExecutable* e = work[i];
+            for (const BytecodeChunk* c : {e->bytecode_chunk.get(), e->suspendable_chunk.get()}) {
+                if (!c || !c->closures) continue;
+                for (const ClosureTemplate& t : *c->closures) add(t.executable.get());
+            }
+        }
+        uint32_t own = 0;
+        bool held = false;
+        for (const auto& [e, n] : internal) {
+            if (e->pinned() || e->ref_count() != n) { held = true; (e->pinned() ? why_pinned : why_refs)++; break; }
+            if (e->script_unit() == u) own++;
+        }
+        if (!held && u->ref_count_ == own) dead.push_back(u);
+        else if (!held) why_unit++;
+    }
+    if (prof) std::fprintf(stderr, "[gc-prof] eval units=%zu dead=%zu kept: pinned=%zu refs=%zu unit=%zu\n", units.size(), dead.size(), why_pinned, why_refs, why_unit);
+    // (Each kept by a reference while the caches go, so that a unit is deleted here, last, whatever order its executables go in.)
+    std::vector<ExecutableRef<ScriptUnit>> holds;
+    holds.reserve(dead.size());
+    for (ScriptUnit* u : dead) holds.emplace_back(u);
+    size_t freed = 0;
+    for (ScriptUnit* u : dead) {
+        auto exes = std::move(u->executables_);
+        auto ctors = std::move(u->ctor_executables_);
+        u->executables_.clear();
+        u->ctor_executables_.clear();
+        exes.clear();
+        ctors.clear();
+        freed++;
+    }
+    holds.clear();
+    return freed;
+}
 
 ExecutableRef<ScriptUnit> ScriptUnit::create(std::unique_ptr<ASTNode> root) {
     auto* unit = new ScriptUnit();

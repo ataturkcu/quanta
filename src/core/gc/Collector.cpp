@@ -8,6 +8,7 @@
 #include <type_traits>
 #include "quanta/core/runtime/ShapeCaches.h"
 #include "quanta/core/gc/Collector.h"
+#include "quanta/parser/ScriptUnit.h"
 #include "quanta/core/gc/FiberRegistry.h"
 #include "quanta/core/runtime/AtomTable.h"
 #include "quanta/core/runtime/RegExp.h"
@@ -2036,6 +2037,7 @@ void finish_major_cycle(MarkVisitor& v) {
     if (!mark_only) {
         g_last_cycle.swept_cells = run_sweep(/*minor=*/false);
         FunctionExecutable::release_unreached_pins();
+        ScriptUnit::collect_dead_units();
         fm5 = std::chrono::steady_clock::now();
         // See the minor path for why the two halves of the cost are handed
         // over separately, and why the live figure comes from the rebuild.
@@ -2571,6 +2573,10 @@ void Collector::safepoint_slow() {
         static const bool old_trigger = [] { const char* e = std::getenv("QUANTA_GC_OLD_TRIGGER"); return !e || e[0] != '0'; }();
         const size_t since = Heap::bytes_since_major();
         bool minor_enough = since < growth_needed;
+        // What evals parsed is freed only by a major (ScriptUnit::collect_dead_units), and a program that evals a great deal allocates few
+        // cells while it does: without this a loop of evals grew for as long as it ran, never reaching the allocation that asks for one.
+        static const size_t kEvalUnitsMajor = [] { const char* e = std::getenv("QUANTA_GC_EVAL_UNITS_KB"); return (e ? static_cast<size_t>(std::atoi(e)) : size_t(32768)) * 1024; }();
+        if (minor_enough && ScriptUnit::collectable_bytes_pending() >= std::max(kEvalUnitsMajor, live / 2)) minor_enough = false;
         if (!minor_enough && old_trigger && !Collector::minors_off_ && g_occupied_after_minor && since < growth_needed * 4) {
             const size_t old_growth = g_occupied_after_minor > live ? g_occupied_after_minor - live : 0;
             if (old_growth < std::max(live, size_t(32) << 20)) minor_enough = true;
