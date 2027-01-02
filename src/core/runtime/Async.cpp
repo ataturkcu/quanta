@@ -1688,6 +1688,7 @@ bool EventLoop::run_due_timers() {
 
         fire_timer(std::move(entry));
         ran = true;
+        if (HostHooks::js_stack_empty()) jit_turn_ended();
     }
     return ran;
 }

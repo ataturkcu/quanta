@@ -8181,6 +8181,7 @@ QUANTA_HANDLER Value h_CallResolvedLean(HANDLER_PARAMS) {
 // of its call sites calls. Installed in the handler table only when the tier is on, so nothing else pays for it.
 [[gnu::noinline]] void note_call(const BytecodeChunk& caller, uint32_t pc, Function* fn, Function* owner) {
     auto& sites = const_cast<BytecodeChunk&>(caller).ensure_ic_feedback().call_sites;
+    caller.note_call_sites_used();
     const FunctionExecutable* exe = fn->get_executable().get();
     const void* id = exe ? static_cast<const void*>(exe) : static_cast<const void*>(fn);
     // Kept in the order of pc, and found by halving: a function that sets up a program has thousands of call sites, and each call looked through all of them.
@@ -13215,6 +13216,91 @@ void jit_forget_cells(JitCode* code) noexcept {
 
 void jit_forget_heap(const Heap* heap) noexcept { VM::jit::forget_thunks_of(heap); VM::jit::opt::forget_compiles(); }
 void jit_forget_chunk(const BytecodeChunk* chunk) noexcept { VM::jit::opt::forget_compiles_of(chunk); }
+// A collection's marking has reached everything strong (before the weak tables are settled and the pool of contexts is pruned). Each optimized unit
+// that names a cell the marking did not reach is found: one whose code is running (on the stack) keeps what it names -- those cells are marked now,
+// and the collector drains them -- and any other is given up (nothing enters it again) and lets go of what it named, which is dead or about to be.
+// A unit a deoptimization already retired holds nothing once it is off the stack. Before this the units kept those cells alive for good: a unit made
+// while a library's one run was hot held that run's closures, and all that they reach, for as long as the program ran (a page's heap grew with each run).
+// The units of native thunks are held by their thunks and not looked at here. True when cells were marked (the collector drains them).
+// Only a major collection (weak) gives a unit up: a minor keeps what the units name, as a strong reference would (marks the young cells among them that it did not
+// reach). A unit made for a closure a loop makes afresh each time (a compiled Scheme's lambdas) would otherwise go at each minor and be made again.
+bool jit_units_after_marking(Visitor& v, bool weak) noexcept {
+    using namespace VM::jit;
+    if (!g_units_weak || g_opt_codes.empty()) return false;
+    if (!weak) {
+        // (what a minor has not marked is young: the old cells' marks stand)
+        bool marked = false;
+        auto keep = [&](Object* o) { if (o && !Heap::test_mark(Heap::exact_cell(o))) { v.visit_object(o); marked = true; } };
+        for (auto& [jc, chunk] : g_opt_codes) {
+            if (jc->owner_thread != &g_thread_marker || g_native_by_chunk.count(chunk)) continue;
+            for (JitCode::OptUnit& u : jc->opt_units) {
+                if (!u.mem) continue;
+                for (Function* f : u.inl_keep) keep(reinterpret_cast<Object*>(f));
+                for (Object* o : u.obj_keep) keep(o);
+                for (const auto& d : u.rtdescs) if (d->owner) keep(static_cast<Object*>(d->owner));
+            }
+        }
+        return marked;
+    }
+    auto alive = [](const void* p) { return !p || Heap::heap_of(p)->retired() || Heap::test_mark(Heap::exact_cell(p)); };
+    struct Cand { JitCode* jc; const BytecodeChunk* chunk; uint32_t k; };
+    std::vector<Cand> cands;
+    for (auto& [jc, chunk] : g_opt_codes) {
+        if (jc->owner_thread != &g_thread_marker || g_native_by_chunk.count(chunk)) continue;
+        for (uint32_t k = 0; k < jc->opt_units.size(); k++) {
+            JitCode::OptUnit& u = jc->opt_units[k];
+            if (!u.mem) continue;
+            const bool has_keeps = !u.inl_keep.empty() || !u.obj_keep.empty() || !u.rtdescs.empty();
+            if (!has_keeps) continue;
+            bool dead = u.entries.empty();
+            if (!dead) for (Function* f : u.inl_keep) if (!alive(f)) { dead = true; break; }
+            if (!dead) for (Object* o : u.obj_keep) if (!alive(o)) { dead = true; break; }
+            if (!dead) for (const auto& d : u.rtdescs) if (d->owner && !alive(d->owner)) { dead = true; break; }
+            if (dead) cands.push_back({jc, chunk, k});
+        }
+    }
+    if (cands.empty()) return false;
+    std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+    ranges.reserve(cands.size());
+    for (const Cand& c : cands) { const auto& u = c.jc->opt_units[c.k]; ranges.push_back({reinterpret_cast<uintptr_t>(u.mem), reinterpret_cast<uintptr_t>(u.mem) + u.mem_size}); }
+    std::unique_ptr<bool[]> hit(new bool[ranges.size()]());
+    Collector::stack_words_hit(ranges.data(), ranges.size(), hit.get());
+    bool marked = false;
+    for (size_t i = 0; i < cands.size(); i++) {
+        JitCode::OptUnit& u = cands[i].jc->opt_units[cands[i].k];
+        if (hit[i]) {
+            // (running: what it names stays, dead or not, until it is off the stack; a live unit that names a dead cell stops being entered)
+            u.entries.clear();
+            if (cands[i].chunk->direct == u.direct.get()) cands[i].chunk->direct = nullptr;
+            for (Function* f : u.inl_keep) if (!alive(f)) { v.visit_object(reinterpret_cast<Object*>(f)); marked = true; }
+            for (Object* o : u.obj_keep) if (!alive(o)) { v.visit_object(o); marked = true; }
+            for (const auto& d : u.rtdescs) if (d->owner && !alive(d->owner)) { v.visit_object(static_cast<Object*>(d->owner)); marked = true; }
+            continue;
+        }
+        u.entries.clear();
+        if (cands[i].chunk->direct == u.direct.get()) cands[i].chunk->direct = nullptr;
+        u.inl_keep.clear();
+        u.obj_keep.clear();
+        for (auto& d : u.rtdescs) d->owner = nullptr;
+    }
+    return marked;
+}
+
+void jit_collection_starts() noexcept { VM::jit::opt::drop_untaken_compiles(); VM::jit::opt::weaken_done_compiles(); }
+void jit_turn_ended() noexcept {
+    VM::jit::retire_idle_thunks();
+    // Optimized units that have not run for two of these passes (three seconds and more) are given up, with their code and what it holds alive (the functions
+    // inlined into it, the objects it took as constants), without waiting for the code budget to run out: units made while a library's one run was hot
+    // held that run's closures, and all they reach, for as long as the program ran. One whose code is on the stack stays.
+    static const long every_ms = [] { const char* e = std::getenv("QUANTA_OPT_IDLE_PASS_MS"); return e ? std::atol(e) : 1500l; }();
+    if (every_ms <= 0) return;
+    static thread_local std::chrono::steady_clock::time_point last{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::milliseconds(every_ms)) return;
+    last = now;
+    VM::jit::opt_reclaim(true);
+}
+void jit_collection_marked(bool (*alive)(const void*)) noexcept { VM::jit::opt::drop_dead_compiles(alive); BytecodeChunk::prune_call_sites(alive); }
 
 void jit_trace(const JitCode* code, Visitor& v) {
     for (const JitIC& ic : code->ics) {
@@ -13228,13 +13314,17 @@ void jit_trace(const JitCode* code, Visitor& v) {
     // (Code compiled in a runtime that has been torn down stays where it is and never runs again; the functions it names are dead with their heap, and
     // tracing one would follow it into the contexts freed with that runtime.)
     auto keep = [&v](Object* fn) { if (fn && !HeapBlock::from_cell(fn)->heap()->retired()) v.visit_object(fn); };
-    for (const auto& unit : code->opt_units)
-        for (const auto& desc : unit.rtdescs)
-            if (desc->owner) keep(static_cast<Object*>(desc->owner));
-    for (const auto& unit : code->opt_units)
-        for (Function* fn : unit.inl_keep) keep(reinterpret_cast<Object*>(fn));
-    for (const auto& unit : code->opt_units)
-        for (Object* o : unit.obj_keep) keep(o);
+    // What an optimized unit stands on (the functions it was compiled in and inlined, the objects it took as constants) is held weakly: see
+    // jit_units_after_marking, which gives up a unit that names a cell the marking did not reach, or keeps that cell when the unit is running.
+    if (!VM::jit::g_units_weak) {
+        for (const auto& unit : code->opt_units)
+            for (const auto& desc : unit.rtdescs)
+                if (desc->owner) keep(static_cast<Object*>(desc->owner));
+        for (const auto& unit : code->opt_units)
+            for (Function* fn : unit.inl_keep) keep(reinterpret_cast<Object*>(fn));
+        for (const auto& unit : code->opt_units)
+            for (Object* o : unit.obj_keep) keep(o);
+    }
 }
 }
 

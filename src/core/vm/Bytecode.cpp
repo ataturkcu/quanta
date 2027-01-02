@@ -6,6 +6,8 @@
 
 #include "quanta/core/gc/Collector.h"
 #include "quanta/core/vm/Bytecode.h"
+#include <mutex>
+#include <unordered_map>
 #include "JitLayout.h"
 #include "quanta/parser/AST.h"
 #include "quanta/core/gc/Visitor.h"
@@ -34,9 +36,56 @@ BytecodeChunk::BytecodeChunk() = default;
 // A build of the optimizing tier running on its own thread reads the chunks of the code it compiles (their bytecode, feedback and environment plans): one that
 // is going away -- a script's top-level code once it has run, an executable the collector frees, everything at the end -- waits for it to end. (Nothing to
 // wait for in the common case: an atomic load. The collector's own entry waits the same way, so a chunk freed by a sweep never waits here.)
+namespace {
+const bool g_call_sites_strong = [] { const char* e = std::getenv("QUANTA_CALL_SITES_STRONG"); return e && e[0] == '1'; }();
+}
+namespace {
+// The chunks whose call sites have recorded a function (note_call), each with the thread that records into it: what prune_call_sites walks, for the
+// collecting thread's own chunks only (another thread's records are its own to prune, and it may be writing them). Chunks are destroyed on more than one
+// thread (the compile thread frees what a build let go), so the table has a lock; a chunk that recorded nothing never takes it.
+std::mutex g_call_site_chunks_lock;
+std::unordered_map<const BytecodeChunk*, const void*>& call_site_chunks() { static auto* s = new std::unordered_map<const BytecodeChunk*, const void*>(); return *s; }
+thread_local const char g_call_site_thread = 0;
+}
+
+void BytecodeChunk::note_call_sites_used() const {
+    if (call_sites_listed) return;
+    call_sites_listed = true;
+    std::lock_guard<std::mutex> lk(g_call_site_chunks_lock);
+    call_site_chunks().emplace(this, &g_call_site_thread);
+}
+
+// A call site's record of the functions it called is for the optimizing tier's next build of the caller (what to inline, what to guard), and it used to keep
+// them alive: the first closure each site saw, with its environment and all it reaches. A site in a long-lived function that once called a closure of a library's
+// one run (a compiler's pass over one file) kept that run for good, and the sites of that run's functions kept the runs they had seen: a page's heap grew with
+// each run. So the record is weak: BytecodeChunk::trace leaves the functions out, and once marking is over a function it did not reach leaves every record
+// (with its executable's id, which could be another's once the cell is reused). A site whose records all go is as one that has recorded nothing yet.
+void BytecodeChunk::prune_call_sites(bool (*alive)(const void*)) {
+    if (g_call_sites_strong) return;
+    std::lock_guard<std::mutex> lk(g_call_site_chunks_lock);
+    for (const auto& [c, thread] : call_site_chunks()) {
+        if (thread != &g_call_site_thread || !c->ic_feedback) continue;
+        for (auto& cs : c->ic_feedback->call_sites) {
+            uint8_t w = 0;
+            for (uint8_t k = 0; k < cs.n; k++) {
+                if (!cs.fns[k] || !alive(cs.fns[k])) continue;
+                cs.fns[w] = cs.fns[k];
+                cs.ids[w] = cs.ids[k];
+                w++;
+            }
+            for (uint8_t k = w; k < cs.n; k++) { cs.fns[k] = nullptr; cs.ids[k] = nullptr; }
+            cs.n = w;
+        }
+    }
+}
+
 BytecodeChunk::~BytecodeChunk() {
     if (Collector::quiesce_hook_) Collector::quiesce_hook_();
     jit_forget_chunk(this);
+    if (call_sites_listed) {
+        std::lock_guard<std::mutex> lk(g_call_site_chunks_lock);
+        call_site_chunks().erase(this);
+    }
 }
 
 std::vector<ClosureTemplate>& BytecodeChunk::ensure_closures() {
@@ -298,8 +347,10 @@ void BytecodeChunk::trace(Visitor& v) const {
         if (const FeedbackBody* body = slot.peek()) trace_feedback_body(*body, v);
     }
     if (ic_feedback) {
-        for (const auto& cs : ic_feedback->call_sites)
-            for (uint8_t k = 0; k < cs.n; k++) v.visit_object(reinterpret_cast<Object*>(cs.fns[k]));
+        // (The functions the call sites have seen are not traced: they are weak, see prune_call_sites.)
+        if (g_call_sites_strong)
+            for (const auto& cs : ic_feedback->call_sites)
+                for (uint8_t k = 0; k < cs.n; k++) v.visit_object(reinterpret_cast<Object*>(cs.fns[k]));
         for (const auto& kfb : ic_feedback->keyed_feedback) {
             if (!kfb) continue;
             for (uint8_t i = 0; i < kfb->transition_count; i++) {
