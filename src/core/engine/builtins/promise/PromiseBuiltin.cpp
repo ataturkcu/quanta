@@ -278,23 +278,22 @@ void register_promise_builtins(Context& ctx) {
             // AlreadyResolved flag, shared by resolve_fn/reject_fn: a resolve() call that
             // chains through a thenable leaves the promise pending, so a later reject()
             // must still be a no-op even though promise->is_pending() would say otherwise.
-            auto already_called = std::make_shared<bool>(false);
-
+            // (The flag lives on the promise: Promise::take_ctor_resolution. Each function captures the promise alone, which std::function keeps in
+            // itself rather than in an allocation of its own.)
+            Promise* const promise_ptr = static_cast<Promise*>(promise.get());
             auto resolve_fn = ObjectFactory::create_native_function("",
-                [promise_ptr = promise.get(), already_called](Context& ctx, std::span<const Value> args, Value receiver) -> Value {
+                [promise_ptr](Context& ctx, std::span<const Value> args, Value receiver) -> Value {
                     (void)ctx;
-                    if (*already_called) return Value();
-                    *already_called = true;
+                    if (!promise_ptr->take_ctor_resolution()) return Value();
                     Value value = args.empty() ? Value() : args[0];
                     promise_ptr->fulfill(value);
                     return Value();
                 }, 1);
 
             auto reject_fn = ObjectFactory::create_native_function("",
-                [promise_ptr = promise.get(), already_called](Context& ctx, std::span<const Value> args, Value receiver) -> Value {
+                [promise_ptr](Context& ctx, std::span<const Value> args, Value receiver) -> Value {
                     (void)ctx;
-                    if (*already_called) return Value();
-                    *already_called = true;
+                    if (!promise_ptr->take_ctor_resolution()) return Value();
                     Value reason = args.empty() ? Value() : args[0];
                     promise_ptr->reject(reason);
                     return Value();
