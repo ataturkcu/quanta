@@ -677,7 +677,12 @@ Value JSON::Parser::parse_string() {
     const uint64_t gen = Collector::sweep_generation() + 1;      // (+1: an entry never filled holds 0)
     // (and of the heap that is active: a thread may run several isolates, each with its own, and a cell of one is never put in another's objects)
     Heap* const heap = Heap::active_or_null();
-    if (e.gen == gen && e.heap == heap && e.hash == h && e.str->byte_size() == str.size() && e.str->str() == str) return Value(e.str);
+    if (e.gen == gen && e.heap == heap && e.hash == h && e.str->byte_size() == str.size() && e.str->str() == str) {
+        // (An open major may not have reached the cell, and nothing may hold it any more: whatever it is stored in now could have been traced
+        // already. It is shaded, as a cell the mutator takes back from a weak table is.)
+        Collector::shade_string(e.str);
+        return Value(e.str);
+    }
     Value v(str);
     if (v.is_string()) { e.gen = gen; e.heap = heap; e.hash = h; e.str = v.as_string(); }
     return v;
