@@ -962,7 +962,7 @@ struct Config {
     bool env_direct = true;           // QUANTA_OPT_ENVDIRECT=0: a unit calls an environment-mode function through the general call
     bool reclaim = true;              // QUANTA_OPT_RECLAIM=0: units that do not run are not given back
     uint32_t budget_offers = 8192;    // QUANTA_OPT_BUDGET_OFFERS: offers of one chunk, past the budget, before the budget grows for it
-    size_t code_rate = 4u << 20;      // QUANTA_OPT_BUDGET_RATE_MB: bytes of code the tier may make per second past the grace period, above the budget
+    size_t code_rate = 4u << 20;      // QUANTA_OPT_BUDGET_RATE_MB: bytes of code the tier may make per second past the grace period, above the budget (1 MB lean)
     double code_grace = 5.0;          // QUANTA_OPT_BUDGET_GRACE_S: seconds from the first compile in which the budget does not grow (a page that is still loading is held to it)
     size_t code_step = 1u << 20;      // QUANTA_OPT_BUDGET_STEP_KB: what the budget grows by each time
     size_t code_extra_max = 32u << 20; // QUANTA_OPT_BUDGET_EXTRA_MB: the most the budget grows by in all
@@ -1022,6 +1022,12 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_POLY")) c.poly_max = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_INLINE")) c.inl = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_ENVDIRECT")) c.env_direct = e[0] && e[0] != '0';
+        // The lean way (Heap::lean, read as the tier starts): a megabyte of code a second past the grace period, not four. A page whose library code is hot in
+        // bursts (a compiler, a formatter, a PDF writer run in turns) had the tier make about 11,000 units in half a minute for some 3,000 functions each hot for
+        // a moment, and the builds, their code and what the allocator kept of their churn were a hundred megabytes of its peak (425 -> 316 MB over 60 s, settled
+        // 300 -> 246 MB, the compiler's runs as fast or faster). Code that stays hot gets the allowance as it is offered again (made_offers). Octane in the
+        // lean way, against the speed mode: TypeScript -11% (-4% with four), EarleyBoyer, which swings between levels on every build, lower, the rest as with four.
+        if (Heap::lean()) c.code_rate = 1u << 20;
         if (const char* e = std::getenv("QUANTA_OPT_BUDGET_RATE_MB")) c.code_rate = static_cast<size_t>(std::atoi(e)) << 20;
         if (const char* e = std::getenv("QUANTA_OPT_RECLAIM")) c.reclaim = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_BUDGET_GRACE_S")) c.code_grace = std::atof(e);
