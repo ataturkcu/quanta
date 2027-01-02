@@ -1745,7 +1745,7 @@ void EventLoop::drop_realm(Realm* realm) {
     // A batch in flight is walked by index-stable iteration in drain_microtasks, so
     // its entries are emptied rather than removed.
     for (MicrotaskEntry& e : draining_queue_) {
-        if (belongs(e)) { e.task = nullptr; e.keep_alive.clear(); }
+        if (belongs(e)) { e.task = nullptr; e.keep_alive.clear(); e.reaction = 0; }
     }
     std::vector<TimerEntry> kept;
     while (!timers_.empty()) {
@@ -1763,7 +1763,16 @@ void EventLoop::drop_realm(Realm* realm) {
 
 void EventLoop::queue_microtask(std::function<void()> task, std::vector<Value> keep_alive, Realm* realm) {
     if (realm && realm->dropped()) return;   // a page that was left: a promise it was waiting on settles now, and its job would run against an emptied global
-    microtask_queue_.push_back({std::move(task), std::move(keep_alive), realm});
+    microtask_queue_.push_back({std::move(task), KeepAlive(std::move(keep_alive)), realm});
+}
+
+void EventLoop::queue_reaction(Context* ctx, uint8_t settled, const Value (&vals)[5], Realm* realm) {
+    if (realm && realm->dropped()) return;
+    MicrotaskEntry& e = microtask_queue_.emplace_back();
+    for (const Value& v : vals) e.keep_alive.inl[e.keep_alive.n++] = v;
+    e.realm = realm;
+    e.reaction_ctx = ctx;
+    e.reaction = settled;
 }
 
 void EventLoop::drain_microtasks() {
@@ -1779,10 +1788,11 @@ void EventLoop::drain_microtasks() {
         draining_queue_ = std::move(microtask_queue_);
         microtask_queue_.clear();
         for (auto& entry : draining_queue_) {
-            if (!entry.task) continue;
+            if (!entry.task && !entry.reaction) continue;
             if (entry.realm && entry.realm->dropped()) continue;
             RealmScope realm_scope(entry.realm ? entry.realm : g_current_realm);
-            entry.task();
+            if (entry.reaction) Promise::run_reaction(entry.reaction_ctx, entry.reaction, entry.keep_alive.begin());
+            else entry.task();
         }
         draining_queue_.clear();
         if (std::chrono::steady_clock::now() > deadline) break;

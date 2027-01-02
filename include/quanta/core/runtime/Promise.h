@@ -100,6 +100,11 @@ public:
 
 private:
     void execute_handlers();
+public:
+    // A reaction job that EventLoop::queue_reaction queued: vals are the promise, its fulfill and reject handlers, the derived promise and the
+    // settled value; settled is 1 for fulfilled, 2 for rejected.
+    static void run_reaction(Context* ctx, uint8_t settled, const Value* vals);
+private:
 };
 
 // get_type()-based replacement for dynamic_cast<Promise*> -- see as_function() in Object.h.
