@@ -1063,6 +1063,16 @@ bool Heap::run_deferred_trim() {
     return true;
 }
 
+bool Heap::idle_trim() {
+    // A page that was left, or a script that finished, leaves its blocks free and resident: in the speed mode only the lean way's decommit of free
+    // blocks is skipped after a collection, since a block the program takes again soon would fault its pages back in. When the host says it is idle,
+    // the next allocation is not soon, and the pages go. (A realm of a page with a JSON workload: 61 MB resident after it was left, 24 MB of it the
+    // cell heap's free blocks.)
+    for (Heap* heap : thread_heaps()) heap->block_allocator_.decommit_free_blocks();
+    do_forced_trim();
+    return true;
+}
+
 void Heap::set_lean(bool lean) {
     g_lean_asked.store(lean ? 2 : 1, std::memory_order_relaxed);
     // (The budget before the first major is the floor: the thread that asks starts with the lean one.)

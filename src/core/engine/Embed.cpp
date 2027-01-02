@@ -912,7 +912,8 @@ void Isolate::CollectGarbage() {
 
 bool Isolate::RunIdleWork() {
     HeapScope heap_scope(isolate_->heap());
-    return Heap::run_deferred_trim();
+    static const bool full = [] { const char* e = std::getenv("QUANTA_IDLE_TRIM"); return !e || e[0] != '0'; }();
+    return full ? Heap::idle_trim() : Heap::run_deferred_trim();
 }
 
 void Isolate::BeginNoCollect() { Collector::begin_no_collect(); }

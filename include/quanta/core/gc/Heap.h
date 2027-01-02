@@ -300,6 +300,9 @@ public:
     // What decommit_idle_memory put off for a moment when nothing is running (the allocators' forced return of every idle page): true if there was any. Call it on the
     // thread of the heap, between frames.
     static bool run_deferred_trim();
+    // The host's idle moment (Embed::Isolate::RunIdleWork): the pages of every free block go back to the system whatever the memory mode, and the
+    // allocators' idle pages with them. True if there was anything to give back.
+    static bool idle_trim();
 
     // Allocation-triggered GC request; the interpreter's safepoint consumes it.
     static bool gc_requested() { return gc_requested_; }
