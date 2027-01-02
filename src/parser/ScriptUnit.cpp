@@ -21,6 +21,10 @@ std::vector<ScriptUnit*>& collectable_units() {
     return units;
 }
 thread_local size_t g_collectable_bytes = 0;
+// How many times over the ordinary share has to pile up before the units ask for a major: doubled (up to 64) each time a collection of them frees
+// under a quarter of them, back to 1 when it frees more. A program that evals code and keeps every function it made (Octane's CodeLoad keeps all its
+// closures in globals) was given a major every 32 MB of eval'd text that found nothing to free, six of them in a run that otherwise had none: 4% slower.
+thread_local size_t g_collect_backoff = 1;
 }
 
 ScriptUnit::~ScriptUnit() {
@@ -44,14 +48,15 @@ void ScriptUnit::mark_collectable(size_t approx_bytes) {
     // (Asked for once each time another share has piled up: the collector decides it is a major, see Collector::safepoint_slow.)
     static thread_local size_t next_request = 0;
     const size_t share = std::max<size_t>(size_t(32) << 20, Heap::live_after_major() / 2);
-    if (next_request < share || g_collectable_bytes < share) next_request = share;
-    if (g_collectable_bytes >= next_request) {
-        next_request = g_collectable_bytes + share;
+    const size_t pending = collectable_bytes_pending();
+    if (next_request < share || pending < share) next_request = share;
+    if (pending >= next_request) {
+        next_request = pending + share;
         Heap::request_gc();
     }
 }
 
-size_t ScriptUnit::collectable_bytes_pending() { return g_collectable_bytes; }
+size_t ScriptUnit::collectable_bytes_pending() { return g_collectable_bytes / g_collect_backoff; }
 
 size_t ScriptUnit::collect_dead_units() {
     g_collectable_bytes = 0;
@@ -93,7 +98,9 @@ size_t ScriptUnit::collect_dead_units() {
         if (!held && u->ref_count_ == own) dead.push_back(u);
         else if (!held) why_unit++;
     }
-    if (prof) std::fprintf(stderr, "[gc-prof] eval units=%zu dead=%zu kept: pinned=%zu refs=%zu unit=%zu\n", units.size(), dead.size(), why_pinned, why_refs, why_unit);
+    if (dead.size() * 4 < units.size()) g_collect_backoff = std::min<size_t>(g_collect_backoff * 2, 64);
+    else g_collect_backoff = 1;
+    if (prof) std::fprintf(stderr, "[gc-prof] eval units=%zu dead=%zu kept: pinned=%zu refs=%zu unit=%zu backoff=%zu\n", units.size(), dead.size(), why_pinned, why_refs, why_unit, g_collect_backoff);
     // (Each kept by a reference while the caches go, so that a unit is deleted here, last, whatever order its executables go in.)
     std::vector<ExecutableRef<ScriptUnit>> holds;
     holds.reserve(dead.size());
