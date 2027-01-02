@@ -13214,7 +13214,30 @@ void jit_forget_cells(JitCode* code) noexcept {
     for (JitIC& ic : code->ics) ic = JitIC{};
 }
 
-void jit_forget_heap(const Heap* heap) noexcept { VM::jit::forget_thunks_of(heap); VM::jit::opt::forget_compiles(); }
+// A heap going away: the optimized units that name one of its cells (held weakly, see jit_units_after_marking) are given up with them, while the heap can
+// still be asked whose a cell is. A later collection on the thread would otherwise ask it of a cell in memory the heap has given back (Embed's sequential
+// runtimes crashed there in the lean way, whose freed blocks go back to the system at once).
+static void forget_units_of(const Heap* heap) noexcept {
+    using namespace VM::jit;
+    auto of = [heap](const void* p) { return p && Heap::heap_of(p) == heap; };
+    for (auto& [jc, chunk] : g_opt_codes) {
+        if (jc->owner_thread != &g_thread_marker) continue;
+        for (JitCode::OptUnit& u : jc->opt_units) {
+            if (!u.mem) continue;
+            bool names = false;
+            for (Function* f : u.inl_keep) if (of(f)) { names = true; break; }
+            if (!names) for (Object* o : u.obj_keep) if (of(o)) { names = true; break; }
+            if (!names) for (const auto& d : u.rtdescs) if (of(d->owner)) { names = true; break; }
+            if (!names) continue;
+            u.entries.clear();
+            if (chunk->direct == u.direct.get()) chunk->direct = nullptr;
+            u.inl_keep.clear();
+            u.obj_keep.clear();
+            for (auto& d : u.rtdescs) d->owner = nullptr;
+        }
+    }
+}
+void jit_forget_heap(const Heap* heap) noexcept { VM::jit::forget_thunks_of(heap); VM::jit::opt::forget_compiles(); forget_units_of(heap); }
 void jit_forget_chunk(const BytecodeChunk* chunk) noexcept { VM::jit::opt::forget_compiles_of(chunk); }
 // A collection's marking has reached everything strong (before the weak tables are settled and the pool of contexts is pruned). Each optimized unit
 // that names a cell the marking did not reach is found: one whose code is running (on the stack) keeps what it names -- those cells are marked now,
