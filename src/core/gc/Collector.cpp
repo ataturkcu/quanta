@@ -1685,6 +1685,7 @@ void run_minor_collection() {
     }
     prof_phase::Scope phase_scope(prof_phase::kGC);
     ++Collector::sweep_generation_;
+    jit_collection_starts();
     // (Survivors are marked and the remembered set emptied: what the table says of a container no longer holds.)
     Collector::clear_barrier_seen();
     struct SeenScope { ~SeenScope() { Collector::clear_barrier_seen(); } } seen_scope;
@@ -1794,6 +1795,8 @@ void run_minor_collection() {
         }
     }
     Collector::mark_step(std::chrono::microseconds(-1));
+    // (and the young cells the optimized units name, which a minor keeps, before the prune too)
+    if (jit_units_after_marking(v, false)) Collector::mark_step(std::chrono::microseconds(-1));
     // (before the prune: what a WeakMap's live key holds is reached only here, and may name a Context)
     v.drain_ephemerons();
 
@@ -1824,6 +1827,7 @@ void run_minor_collection() {
 
     v.drain_ephemerons();
     v.finalize_ephemerons();
+    jit_collection_marked([](const void* p) { return Heap::test_mark(Heap::exact_cell(p)); });
     auto t4 = std::chrono::steady_clock::now();
 
     g_last_cycle = Collector::CycleStats{};
@@ -1975,6 +1979,7 @@ void finish_major_cycle(MarkVisitor& v) {
     // reached only by it, and may be a closure of a Context the prune below
     // would otherwise free before the fixpoint got to the closure.
     auto fm0 = std::chrono::steady_clock::now();
+    if (jit_units_after_marking(v, true)) Collector::mark_step(std::chrono::microseconds(-1));
     v.drain_ephemerons();
     bool any_forced = false;
     std::vector<std::pair<Engine*, std::vector<Context*>>> doomed;
@@ -2024,6 +2029,7 @@ void finish_major_cycle(MarkVisitor& v) {
     auto fm1 = std::chrono::steady_clock::now();
     v.drain_ephemerons();
     v.finalize_ephemerons();
+    jit_collection_marked([](const void* p) { return Heap::test_mark(Heap::exact_cell(p)); });
 
     g_last_cycle = Collector::CycleStats{};
     g_last_cycle.minor = false;
@@ -2143,6 +2149,8 @@ Collector::SliceResult run_major_slice(std::chrono::microseconds budget) {
     bool cycle_opened = false;
     if (!Collector::major_in_progress_) {
         Heap::clear_gc_request();
+        // (first, so that what those builds alone kept alive is found dead by this cycle)
+        jit_collection_starts();
         auto clear_t0 = std::chrono::steady_clock::now();
         static const bool par_clear = [] { const char* e = std::getenv("QUANTA_GC_PAR_SWEEP"); return !e || std::atoi(e) != 0; }();
         if (par_clear) Heap::clear_all_marks_parallel([](const Heap::ParallelTask& task) { ParallelMarkPool::instance().run_tasks(task); });

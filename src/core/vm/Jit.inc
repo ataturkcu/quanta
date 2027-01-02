@@ -3151,9 +3151,12 @@ std::unique_ptr<JitCode, JitCodeDeleter> Compiler::compile(const char*& why) {
 
 // Every JitCode of this thread that has optimizing-tier units, with its chunk: what the reclaim pass walks (free_code takes a JitCode out).
 inline thread_local std::unordered_map<JitCode*, const BytecodeChunk*> g_opt_codes;
+// QUANTA_OPT_STRONG_KEEPS=1: an optimized unit keeps what it stands on alive (as it did), instead of holding it weakly (jit_units_after_marking).
+inline const bool g_units_weak = [] { const char* e = std::getenv("QUANTA_OPT_STRONG_KEEPS"); return !(e && e[0] == '1'); }();
 
 inline void epoch_sites_forget(void* mem);
 
+inline void forget_call_ics_in_thunks(const JitCode::OptUnit& u) noexcept;
 void free_code(JitCode* c) noexcept {
     if (!c) return;
     g_opt_codes.erase(c);
@@ -3163,6 +3166,9 @@ void free_code(JitCode* c) noexcept {
     }
     for (auto& u : c->opt_units) {
         if (!u.mem) continue;      // (given back by the reclaim pass)
+        // (as opt_unit_release: the caches of the unit's call sites are named by the lists of the thunks they were bound to, which would be left
+        // pointing at freed memory)
+        if (!u.call_ics.empty() && c->owner_thread == &g_thread_marker) forget_call_ics_in_thunks(u);
         epoch_sites_forget(u.mem);
         release_code(u.mem, u.mem_size);
         g_cfg.mapped_bytes -= u.mem_size;
@@ -3317,6 +3323,8 @@ struct NativeThunk {
     uint8_t rebuilds = 0;
     bool big = false;          // its unit inlines a callee larger than an inline (opt::g_last_thunk_big): a rebuild costs as much as a function's compile
     std::vector<std::pair<JitCallIC*, int>> ics;     // the cache ways that point at this entry
+    uint64_t seen_use = ~0ull;  // (retire_idle_thunks) what native_thunk_use() was when it last moved, and when that was
+    std::chrono::steady_clock::time_point used_at{};
 };
 inline thread_local std::unordered_map<const BytecodeChunk*, NativeThunk*> g_native_by_chunk;
 inline thread_local std::unordered_map<uint64_t, std::unique_ptr<NativeThunk>> g_native_thunks;
@@ -3354,6 +3362,14 @@ void forget_code_ways(const BytecodeChunk* chunk) noexcept {
 inline void forget_pending_thunk_compile(const BytecodeChunk* chunk);
 inline NativeThunkFront& native_thunk_front_slot(uint64_t key) noexcept { return g_native_thunk_front[((key >> 4) ^ (key >> 12)) & 255]; }
 inline NativeThunk* native_thunk_make(Frame& caller, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, bool construct);
+// The caches of a unit's call sites leave the lists of the thunks they were bound to, before the unit's code and caches go.
+inline void forget_call_ics_in_thunks(const JitCode::OptUnit& u) noexcept {
+    for (auto& [key, nt] : g_native_thunks)
+        if (nt) std::erase_if(nt->ics, [&](const std::pair<JitCallIC*, int>& pr) {
+            for (const auto& c : u.call_ics) if (c.get() == pr.first) return true;
+            return false;
+        });
+}
 // A thunk roots the functions it stands on. Those of a heap being retired are dead, and so is the thunk: nothing can call it again.
 inline void forget_thunks_of(const Heap* heap) noexcept {
     for (auto it = g_native_thunks.begin(); it != g_native_thunks.end();) {
@@ -3546,6 +3562,68 @@ inline void fault_sites_add(void* mem, uint8_t* start, const std::vector<FaultSi
 inline void fault_sites_add(void*, uint8_t*, const std::vector<FaultSiteOut>&, size_t) {}
 #endif
 inline void forget_pending_thunk_compile(const BytecodeChunk* chunk) { opt::g_pending_compiles.erase({chunk, 0u, true}); }
+
+// A thunk roots every function its units stand on, and nothing lets those go while it stands: the thunks made for the closures of a library's one run (a compiler's
+// pass over one file) kept that run's closures, and all that they reach, alive for good, one run more with each. So a thunk that nothing has called through for
+// QUANTA_THUNK_IDLE_MS (2 s) goes, with its units, as a retired heap's do (forget_thunks_of): a call of its callee later goes the helper's way and makes it again.
+// One whose build is on the compile thread stays. Looked at when no script is running (jit_turn_ended: the engine's own frames hold thunks across allocations), at
+// most every quarter of a second; one whose code is on the stack stays all the same.
+void opt_unit_release(JitCode::OptUnit& u);
+inline uint64_t native_thunk_use(const NativeThunk& t) {
+    uint64_t use = static_cast<uint64_t>(t.stale_calls) + t.deopts + t.rebuilds + t.runs_before_stale;
+    if (const JitCode* jc = t.chunk ? t.chunk->jit.get() : nullptr)
+        for (const auto& u : jc->opt_units) if (u.rt) use += u.rt->native_runs + u.rt->opt_runs;
+    return use;
+}
+inline void retire_idle_thunks() noexcept {
+    if (g_native_thunks.empty()) return;
+    static const bool off = [] { const char* e = std::getenv("QUANTA_THUNK_KEEP_IDLE"); return e && e[0] == '1'; }();
+    if (off) return;
+    static const long idle_ms = [] { const char* e = std::getenv("QUANTA_THUNK_IDLE_MS"); return e ? std::atol(e) : 2000l; }();
+    static thread_local std::chrono::steady_clock::time_point last{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::milliseconds(250)) return;
+    last = now;
+    std::vector<uint64_t> idle;
+    std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+    std::vector<size_t> first;      // idle[i]'s ranges start at first[i]
+    for (auto& [key, nt] : g_native_thunks) {
+        // (one whose build is done but was never taken -- its callee is not called any more -- counts as idle too; a build still running does not)
+        if (!nt || (nt->building && nt->chunk && opt::compile_running(*nt->chunk, 0, true))) continue;
+        const uint64_t use = native_thunk_use(*nt);
+        if (use != nt->seen_use) { nt->seen_use = use; nt->used_at = now; continue; }
+        if (now - nt->used_at < std::chrono::milliseconds(idle_ms)) continue;
+        idle.push_back(key);
+        first.push_back(ranges.size());
+        if (const JitCode* jc = nt->chunk ? nt->chunk->jit.get() : nullptr)
+            for (const auto& u : jc->opt_units) if (u.mem) ranges.push_back({reinterpret_cast<uintptr_t>(u.mem), reinterpret_cast<uintptr_t>(u.mem) + u.mem_size});
+    }
+    if (idle.empty()) return;
+    std::unique_ptr<bool[]> hit(new bool[ranges.size() + 1]());
+    if (!ranges.empty()) Collector::stack_words_hit(ranges.data(), ranges.size(), hit.get());
+    first.push_back(ranges.size());
+    bool any = false;
+    for (size_t i = 0; i < idle.size(); i++) {
+        bool on_stack = false;
+        for (size_t r = first[i]; r < first[i + 1]; r++) if (hit[r]) { on_stack = true; break; }
+        if (on_stack) continue;
+        auto it = g_native_thunks.find(idle[i]);
+        if (it == g_native_thunks.end()) continue;
+        NativeThunk* nt = it->second.get();
+        if (nt) {
+            if (nt->building) forget_pending_thunk_compile(nt->chunk.get());
+            // (Its units go as the reclaim pass lets a unit go: their call sites' caches are named in other thunks' lists, which freeing the chunk's code alone
+            // would leave pointing at freed memory.)
+            if (JitCode* jc = nt->chunk ? nt->chunk->jit.get() : nullptr) for (auto& u : jc->opt_units) if (u.mem) opt_unit_release(u);
+            for (auto& [ic, way] : nt->ics) { ic->fn_bits[way] = 0; ic->entry[way] = nullptr; }
+            std::erase_if(g_native_by_chunk, [nt](const auto& entry) { return entry.second == nt; });
+        }
+        g_native_thunks.erase(it);
+        any = true;
+    }
+    if (any) native_thunk_front_clear();
+}
+
 
 // The interpreter's offer at a hot back edge (see osr_try in Interpreter.cpp).
 int osr(Frame& f, uint32_t target, const Value& acc);
@@ -3759,14 +3837,8 @@ std::set<std::pair<const BytecodeChunk*, uint32_t>>& opt_refused() {
 // the memory of every unit that nothing enters is freed, unless a word on a stack says that something is still running in it (a return address into its code: an activation
 // that called out, a suspended fiber). A function whose unit was given up is offered to the tier again when it runs again.
 void opt_unit_release(JitCode::OptUnit& u) {
-    if (!u.call_ics.empty()) {
-        // (The caches of this unit's call sites are named by the lists of the thunks they were bound to.)
-        for (auto& [key, nt] : g_native_thunks)
-            if (nt) std::erase_if(nt->ics, [&](const std::pair<JitCallIC*, int>& pr) {
-                for (const auto& c : u.call_ics) if (c.get() == pr.first) return true;
-                return false;
-            });
-    }
+    // (The caches of this unit's call sites are named by the lists of the thunks they were bound to.)
+    if (!u.call_ics.empty()) forget_call_ics_in_thunks(u);
     epoch_sites_forget(u.mem);
     release_code(u.mem, u.mem_size);
     g_cfg.mapped_bytes -= u.mem_size;
@@ -5325,6 +5397,8 @@ inline void native_thunk_poll(Frame& caller, NativeThunk& t, const Value& this_v
     const int r = opt::compile_poll(ch, 0, true, &peek, made, &ninfo);
     if (r == 0 || r == 3) return;
     t.building = false;
+    // No build any more: a collection let it go, the callee it was made for being dead (drop_dead_compiles). Not a refusal: the thunk is built again when asked.
+    if (r < 0) { t.build_fn = nullptr; return; }
     Function* fn = t.build_fn;
     t.build_fn = nullptr;
     const bool rebuild = t.build_rebuild;

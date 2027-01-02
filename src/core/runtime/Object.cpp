@@ -433,8 +433,14 @@ void Object::erase_extra_property_order(const std::string& key) {
     RareExtras* e = peek_extras();
     if (!e) return;
     auto& order = e->extra_property_order;
+    if (order.empty()) return;
+    // The entries are atoms (push_extra_property_order interns the key), so the key's own atom is what to look for: a compare of pointers, where
+    // comparing each entry's text read every string of the order, a cache miss each, at every delete. A dictionary of 20 thousand keys
+    // losing half of them took 200 ms.
+    String* atom = AtomTable::find(key);
+    if (!atom) return;
     order.erase(std::remove_if(order.begin(), order.end(),
-        [&](const auto& p) { return p.first->str() == key; }), order.end());
+        [atom](const auto& p) { return p.first == atom; }), order.end());
 }
 
 bool Object::note_descriptor_value_cached(const std::string& key) {
