@@ -2584,7 +2584,7 @@ void Collector::safepoint_slow() {
         // to four times the allocation that would otherwise have asked for it. (A page of a browser that allocates gigabytes over a live set of a few
         // megabytes ran a major every 64 MB, each marking the same live set. With 32 MB in place of 16, a page whose objects live a little longer than
         // a minor -- a render loop's trees, an app's models -- kept 32 MB of them dead in the old generation over a live set of 20: 15 to 20% of its
-        // peak, for majors that mark those 20 MB in a few milliseconds.)
+        // peak, for majors that mark those 20 MB in a few milliseconds. 8 MB took a parser's peak down by another 8%, with Octane's scores as they were.)
         static const bool old_trigger = [] { const char* e = std::getenv("QUANTA_GC_OLD_TRIGGER"); return !e || e[0] != '0'; }();
         const size_t since = Heap::bytes_since_major();
         bool minor_enough = since < growth_needed;
@@ -2594,7 +2594,7 @@ void Collector::safepoint_slow() {
         if (minor_enough && ScriptUnit::collectable_bytes_pending() >= std::max(kEvalUnitsMajor, live / 2)) minor_enough = false;
         if (!minor_enough && old_trigger && !Collector::minors_off_ && g_occupied_after_minor && since < growth_needed * 4) {
             const size_t old_growth = g_occupied_after_minor > live ? g_occupied_after_minor - live : 0;
-            static const size_t old_min = [] { const char* e = std::getenv("QUANTA_GC_OLD_MIN_KB"); return (e ? static_cast<size_t>(std::atoi(e)) : size_t(16384)) * 1024; }();
+            static const size_t old_min = [] { const char* e = std::getenv("QUANTA_GC_OLD_MIN_KB"); return (e ? static_cast<size_t>(std::atoi(e)) : size_t(8192)) * 1024; }();
             if (old_growth < std::max(live, old_min)) minor_enough = true;
         }
         if (!barriers_disabled() && minor_enough && Collector::minors_off_) {
