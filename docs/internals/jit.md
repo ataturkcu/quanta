@@ -97,7 +97,7 @@ Apple Silicon: a process using the JIT needs to be allowed to create `MAP_JIT` m
 
 | variable | meaning |
 |---|---|
-| `QUANTA_JIT=0` | disable |
+| `QUANTA_JIT=1`, `QUANTA_JIT=0` | enable, disable. Off by default on Linux x86-64, where the optimizing tier takes every loop and hot function first and what was left to this JIT ran no faster than the interpreter; on elsewhere, where that has not been measured |
 | `QUANTA_JIT_MODE=0` | also compile loop-free functions that become hot |
 | `QUANTA_JIT_THRESHOLD=n` | calls before a loop-free function is compiled (default 6; loops: 2) |
 | `QUANTA_JIT_MAXBYTES=n` | largest bytecode attempted (default 16384) |

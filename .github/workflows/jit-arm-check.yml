@@ -2,7 +2,7 @@ name: JIT check (ARM)
 
 # Run by hand only (Actions tab -> "JIT check (ARM)" -> Run workflow). Builds the engine on real
 # AArch64 hardware (Apple Silicon, Linux and Windows) and runs a smoke test with the baseline JIT forced on
-# for a small loop, which fails if the JIT compiled nothing: a process that cannot map executable
+# (QUANTA_JIT=1: it is off by default on Linux x86-64) for a small loop, which fails if the JIT compiled nothing: a process that cannot map executable
 # memory leaves every function interpreted, and that must not look like a pass.
 
 on:
@@ -51,7 +51,7 @@ jobs:
           function f(n) { var s = 0; for (var i = 0; i < n; i++) { s += i * 2 - 1; } return s; }
           console.log(f(100000));
           JS
-          QUANTA_JIT_LOG=1 QUANTA_JIT_THRESHOLD=1 QUANTA_JIT_MODE=0 build/bin/quanta /tmp/jit.js 2>&1 | grep -v tally | tee /tmp/jit.out
+          QUANTA_JIT=1 QUANTA_JIT_LOG=1 QUANTA_JIT_THRESHOLD=1 QUANTA_JIT_MODE=0 build/bin/quanta /tmp/jit.js 2>&1 | grep -v tally | tee /tmp/jit.out
           grep -q '^9999800000$' /tmp/jit.out
           grep -q 'compiled=[1-9]' /tmp/jit.out
 
@@ -83,6 +83,7 @@ jobs:
           function f(n) { var s = 0; for (var i = 0; i < n; i++) { s += i * 2 - 1; } return s; }
           console.log(f(100000));
           '@ | Set-Content -Path jit.js
+          $env:QUANTA_JIT = "1"
           $env:QUANTA_JIT_LOG = "1"
           $env:QUANTA_JIT_THRESHOLD = "1"
           $env:QUANTA_JIT_MODE = "0"
