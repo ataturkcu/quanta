@@ -659,10 +659,13 @@ void Object::realloc_butterfly(uint32_t new_elements_capacity, uint32_t new_shap
     // of magnitude. For an array it matters entirely -- a million elements is
     // eight megabytes behind a twenty-four byte cell, and a program that
     // allocates nothing else runs to completion without ever collecting.
-    // So the pressure is reported once a butterfly is past what any single
-    // cell could have been, and it is the growth that is reported: the old
-    // block is handed back below, so the difference is what is newly held.
-    if (new_bytes >= Heap::kMaxTier1Size) {
+    // So the growth is reported, every time: the old block is handed back
+    // below, so the difference is what is newly held. (Once only past what a
+    // single cell could have been, a butterfly of a few hundred bytes went
+    // unseen behind a cell of 48: Crypto's numbers are objects with a few
+    // dozen elements each, and the young generation the budget let through
+    // held two to three times its own size in them, 60 MB of the peak.)
+    {
         size_t old_bytes = 0;
         if (butterfly_) old_bytes = butterfly_block_bytes();
         if (new_bytes > old_bytes) Heap::note_extra_bytes(new_bytes - old_bytes);
