@@ -447,39 +447,28 @@ void Promise::execute_handlers() {
             continue;
         }
 
-        Context* ctx = call_ctx;
-        queue_ctx->queue_microtask([self, ctx, on_fulfilled, on_rejected, child,
-                              settled_state, settled_value]() mutable {
-            if (settled_state == PromiseState::FULFILLED) {
-                if (on_fulfilled) {
-                    std::vector<Value> args = {settled_value};
-                    Value result = on_fulfilled->call(*ctx, args);
-                    if (ctx->has_exception()) {
-                        Value exc = ctx->get_exception();
-                        ctx->clear_exception();
-                        if (child) child->reject(exc);
-                    } else {
-                        if (child) child->fulfill(result);
-                    }
-                } else {
-                    if (child) child->fulfill(settled_value);
-                }
-            } else { // REJECTED
-                if (on_rejected) {
-                    std::vector<Value> args = {settled_value};
-                    Value result = on_rejected->call(*ctx, args);
-                    if (ctx->has_exception()) {
-                        Value exc = ctx->get_exception();
-                        ctx->clear_exception();
-                        if (child) child->reject(exc);
-                    } else {
-                        if (child) child->fulfill(result);
-                    }
-                } else {
-                    if (child) child->reject(settled_value);
-                }
-            }
-        }, {Value(self), Value(on_fulfilled), Value(on_rejected), Value(child), settled_value});
+        const Value vals[5] = {Value(self), on_fulfilled ? Value(on_fulfilled) : Value(), on_rejected ? Value(on_rejected) : Value(),
+                               child ? Value(static_cast<Object*>(child)) : Value(), settled_value};
+        EventLoop::instance().queue_reaction(call_ctx, settled_state == PromiseState::FULFILLED ? 1 : 2, vals, queue_ctx->realm());
+    }
+}
+
+void Promise::run_reaction(Context* ctx, uint8_t settled, const Value* vals) {
+    Function* handler = vals[settled == 1 ? 1 : 2].is_function() ? vals[settled == 1 ? 1 : 2].as_function() : nullptr;
+    Promise* child = vals[3].is_object() ? as_promise(vals[3].as_object()) : nullptr;
+    const Value& settled_value = vals[4];
+    if (!handler) {
+        if (child) { if (settled == 1) child->fulfill(settled_value); else child->reject(settled_value); }
+        return;
+    }
+    std::vector<Value> args = {settled_value};
+    Value result = handler->call(*ctx, args);
+    if (ctx->has_exception()) {
+        Value exc = ctx->get_exception();
+        ctx->clear_exception();
+        if (child) child->reject(exc);
+    } else if (child) {
+        child->fulfill(result);
     }
 }
 

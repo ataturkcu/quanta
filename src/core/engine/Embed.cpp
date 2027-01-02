@@ -913,6 +913,7 @@ void Isolate::CollectGarbage() {
 bool Isolate::RunIdleWork() {
     HeapScope heap_scope(isolate_->heap());
     static const bool full = [] { const char* e = std::getenv("QUANTA_IDLE_TRIM"); return !e || e[0] != '0'; }();
+    if (HostHooks::js_stack_empty()) jit_turn_ended();
     return full ? Heap::idle_trim() : Heap::run_deferred_trim();
 }
 

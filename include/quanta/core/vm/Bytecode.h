@@ -36,6 +36,17 @@ void jit_forget_heap(const class Heap* heap) noexcept;
 struct BytecodeChunk;
 // A chunk is going away: the builds of it handed to the compile thread that are not installed yet go too (they are found by its address, which a later chunk may have).
 void jit_forget_chunk(const BytecodeChunk* chunk) noexcept;
+// A collection is about to scan its roots: the finished builds that wait for their calls stop rooting what they name. And its marking is over: the builds
+// that name a cell it did not reach go (alive says whether a cell was reached).
+void jit_collection_starts() noexcept;
+void jit_collection_marked(bool (*alive)(const void*)) noexcept;
+// No script is running (a task of the event loop has ended, or the host is idle): the optimizing tier lets go of the native thunks nothing has called for a while.
+// Only here, where no native frame of the engine can be holding one.
+void jit_turn_ended() noexcept;
+// The collection's marking is done but for the weak tables: in a major (weak), optimized units that name an unreached cell are given up, or keep it while
+// running; in a minor they keep it (true: cells were marked, to be drained).
+class Visitor;
+bool jit_units_after_marking(Visitor& v, bool weak) noexcept;
 namespace VM {
 // Whether the chunk is a bare `return <constant | this | this.name>` (see try_leaf_call
 // in Interpreter.h). Looks at the bytes the first time and remembers the answer.
@@ -1305,6 +1316,10 @@ struct BytecodeChunk {
     // alternative is a nested interpreter loop. entry_too_small: the tier declined for that reason alone.
     mutable bool unit_callee : 1 = false;
     mutable bool entry_too_small : 1 = false;
+    // The optimizing tier dropped a finished build of this chunk that nobody took (Opt.inc, drop_untaken_compiles): the next one is kept until it is.
+    mutable bool opt_kept_build : 1 = false;
+    // It is in the list of chunks whose call sites have recorded functions (note_call_sites_used, prune_call_sites).
+    mutable bool call_sites_listed : 1 = false;
     // The helper that calls a function from generated code has decided this one will not get a native unit (bit 0 for a call, bit 1 for a `new`): it does not look again.
     mutable uint8_t native_off : 2 = 0;
     // A constructor whose body is only `this.name = <parameter or small constant>` stores (Interpreter.cpp, ctor_leaf_construct): 0 not looked at, 1 yes, 2 no, 3 yes but a call just failed.
@@ -1520,6 +1535,9 @@ struct BytecodeChunk {
     BytecodeChunk();
     // Out of line for the same reason ensure_closures is.
     ~BytecodeChunk();
+    // note_call: this chunk's call sites record functions, weakly (see prune_call_sites, which a collection calls once its marking is over).
+    void note_call_sites_used() const;
+    static void prune_call_sites(bool (*alive)(const void*));
 
     void trace(Visitor& v) const;
     // Forgets the cells the call sites' feedback has learned (see FunctionExecutable::drop_feedback_of).

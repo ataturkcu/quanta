@@ -16,6 +16,7 @@
 #include <functional>
 #include <vector>
 #include <queue>
+#include <deque>
 #include <unordered_set>
 #include <unordered_map>
 #include <chrono>
@@ -396,14 +397,40 @@ private:
     // realm's script silently never settled). keep_alive lists every cell
     // a task's lambda captures: closure storage is invisible to the
     // collector, the queue entry is its GC anchor (see gc_trace).
+    // The cells a job holds: up to five in the entry itself (a promise reaction holds five), more in a vector of their own. A vector for every job was an
+    // allocation of its own, 40 bytes and the allocator's due, for each of 200 thousand pending reactions.
+    struct KeepAlive {
+        static constexpr uint32_t kInline = 5;
+        Value inl[kInline];
+        uint32_t n = 0;
+        std::unique_ptr<std::vector<Value>> more;
+        KeepAlive() = default;
+        KeepAlive(std::vector<Value>&& v) {
+            if (v.size() <= kInline) { for (const Value& x : v) inl[n++] = x; }
+            else { more = std::make_unique<std::vector<Value>>(std::move(v)); }
+        }
+        KeepAlive(KeepAlive&&) noexcept = default;
+        KeepAlive& operator=(KeepAlive&&) noexcept = default;
+        const Value* begin() const { return more ? more->data() : inl; }
+        const Value* end() const { return more ? more->data() + more->size() : inl + n; }
+        const Value& operator[](size_t i) const { return begin()[i]; }
+        void clear() { n = 0; more.reset(); }
+    };
     struct MicrotaskEntry {
         std::function<void()> task;
-        std::vector<Value> keep_alive;
+        KeepAlive keep_alive;
         // The realm the job belongs to: it runs with that realm current.
         Realm* realm = nullptr;
+        // A promise reaction job (Promise::run_reaction): no task, keep_alive holds the promise, its two handlers, the derived promise and the
+        // settled value, and these say where it runs and how the promise settled (1 fulfilled, 2 rejected). Its lambda was 56 bytes of captures,
+        // which std::function keeps in an allocation of its own.
+        Context* reaction_ctx = nullptr;
+        uint8_t reaction = 0;
     };
-    std::vector<MicrotaskEntry> microtask_queue_;
-    std::vector<MicrotaskEntry> draining_queue_;  // batch in flight (traced too)
+    // A deque, not a vector: a vector that grows by doubling held the old array and the new one at once, three times the entries, when a program
+    // settles a few hundred thousand promises in one go.
+    std::deque<MicrotaskEntry> microtask_queue_;
+    std::deque<MicrotaskEntry> draining_queue_;  // batch in flight (traced too)
     // A checkpoint asked for from inside a job, or from the native a job called, is the one
     // already under way (HTML: "performing a microtask checkpoint").
     bool draining_ = false;
@@ -444,6 +471,8 @@ public:
 
     // The single, shared job queue -- see microtask_queue_'s own doc comment.
     void queue_microtask(std::function<void()> task, std::vector<Value> keep_alive, Realm* realm = nullptr);
+    // A promise reaction job, in the same queue and order as every other job: see MicrotaskEntry::reaction.
+    void queue_reaction(Context* ctx, uint8_t settled, const Value (&vals)[5], Realm* realm);
     void drain_microtasks();
     bool has_pending_microtasks() const { return !microtask_queue_.empty(); }
     // Drops every timer and queued job. For when the last realm on the thread is
