@@ -962,7 +962,7 @@ struct Config {
     bool env_direct = true;           // QUANTA_OPT_ENVDIRECT=0: a unit calls an environment-mode function through the general call
     bool reclaim = true;              // QUANTA_OPT_RECLAIM=0: units that do not run are not given back
     uint32_t budget_offers = 8192;    // QUANTA_OPT_BUDGET_OFFERS: offers of one chunk, past the budget, before the budget grows for it
-    size_t code_rate = 4u << 20;      // QUANTA_OPT_BUDGET_RATE_MB: bytes of code the tier may make per second past the grace period, above the budget
+    size_t code_rate = 4u << 20;      // QUANTA_OPT_BUDGET_RATE_MB: bytes of code the tier may make per second past the grace period, above the budget (1 MB lean)
     double code_grace = 5.0;          // QUANTA_OPT_BUDGET_GRACE_S: seconds from the first compile in which the budget does not grow (a page that is still loading is held to it)
     size_t code_step = 1u << 20;      // QUANTA_OPT_BUDGET_STEP_KB: what the budget grows by each time
     size_t code_extra_max = 32u << 20; // QUANTA_OPT_BUDGET_EXTRA_MB: the most the budget grows by in all
@@ -1022,6 +1022,12 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_POLY")) c.poly_max = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_INLINE")) c.inl = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_ENVDIRECT")) c.env_direct = e[0] && e[0] != '0';
+        // The lean way (Heap::lean, read as the tier starts): a megabyte of code a second past the grace period, not four. A page whose library code is hot in
+        // bursts (a compiler, a formatter, a PDF writer run in turns) had the tier make about 11,000 units in half a minute for some 3,000 functions each hot for
+        // a moment, and the builds, their code and what the allocator kept of their churn were a hundred megabytes of its peak (425 -> 316 MB over 60 s, settled
+        // 300 -> 246 MB, the compiler's runs as fast or faster). Code that stays hot gets the allowance as it is offered again (made_offers). Octane in the
+        // lean way, against the speed mode: TypeScript -11% (-4% with four), EarleyBoyer, which swings between levels on every build, lower, the rest as with four.
+        if (Heap::lean()) c.code_rate = 1u << 20;
         if (const char* e = std::getenv("QUANTA_OPT_BUDGET_RATE_MB")) c.code_rate = static_cast<size_t>(std::atoi(e)) << 20;
         if (const char* e = std::getenv("QUANTA_OPT_RECLAIM")) c.reclaim = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_BUDGET_GRACE_S")) c.code_grace = std::atof(e);
@@ -10984,8 +10990,9 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_defineown(VM::Frame* f, uint64_t obj_bi
         return Value();
     });
 }
-// A string a unit walks by byte (K::StrLen, K::StrElem) that is made of pieces, or whose bytes have not been looked at: flattened and looked at. 1 when
-// it is now flat and all single bytes. (Flattening writes the string's own buffer: nothing on the heap moves or is collected.)
+// A string a unit walks by byte (K::StrLen, K::StrElem) that is made of pieces, or whose bytes have not been looked at: flattened and looked at. The
+// string itself when it is now flat and all single bytes, else 0: the caller's register for it may be a scratch one that the call takes, so it is put back
+// from the answer. (Flattening writes the string's own buffer: nothing on the heap moves or is collected.)
 // The tagged one-character string of byte `c` (below 128), made if it has not been: 0 when it cannot be had.
 inline QUANTA_JIT_ABI uint64_t helper_single_char(uint64_t c) noexcept {
     const String* s = String::single_char(static_cast<unsigned char>(c));
@@ -10993,7 +11000,7 @@ inline QUANTA_JIT_ABI uint64_t helper_single_char(uint64_t c) noexcept {
 }
 inline QUANTA_JIT_ABI uint64_t helper_str_prepare(const String* s) noexcept {
     (void)s->str();         // (flattens a string made of pieces, and only such a one)
-    return s->is_ascii() ? 1 : 0;
+    return s->is_ascii() ? reinterpret_cast<uint64_t>(s) : 0;
 }
 inline QUANTA_JIT_ABI uint64_t helper_rt_typeof(VM::Frame* f, uint64_t v, uint64_t, uint64_t) noexcept {
     (void)f;   // typeof cannot throw or run script
@@ -20232,6 +20239,7 @@ inline void Emitter::emit_node(int32_t id) {
                 restore_live(bytes);
                 a_.test(RAX, RAX);
                 a_.jcc(CC_E, *dl);
+                if (o != RAX) a_.mov(o, RAX);      // (the string: `o` may be a scratch register the call did not keep)
                 a_.jmp(check);
             });
         }
@@ -21296,6 +21304,8 @@ struct CompileJob {
     void* code_mem = nullptr;
     size_t code_size = 0;
     uint8_t* code_start = nullptr;
+    size_t code_len = 0;                // bytes.size() when the code was made: the bytes go once they are copied into code_mem
+    std::chrono::steady_clock::time_point done_seen{};   // (done, not taken) when drop_untaken_compiles first found it so
     Result result = kRefused;
     std::atomic<int> state{0};          // 0 queued, 1 running, 2 done
     std::atomic<int>* inflight = nullptr;
@@ -21341,6 +21351,8 @@ inline void Graph::capture_thread() {
 }
 
 inline thread_local bool g_budget_pending = false;     // the last compile was turned down for the code budget only: the chunk is offered again later
+// How many calls the offer being made stands for (opt_fn_enter: a function turned down for the budget is offered again after that many calls, not at the next one).
+inline thread_local uint32_t g_offer_weight = 1;
 inline thread_local bool g_compile_pending = false;    // the last offer found (or left) the chunk's compile running on the compile thread: offer it again soon
 
 // Whether a compile may start now (the bisecting limits, the code budgets).
@@ -21366,7 +21378,8 @@ inline bool compile_admit(const BytecodeChunk& chunk, uint32_t pc, bool native) 
         static thread_local std::unordered_map<const BytecodeChunk*, uint32_t> g_made_offers;
         if (g_cfg.opt_made_bytes >= allowed + g_made_extra && config().made_offers) {
             uint32_t& offers = g_made_offers[&chunk];
-            if (++offers >= config().made_offers && g_made_extra + config().code_step <= config().code_extra_max) {
+            offers += g_offer_weight;
+            if (offers >= config().made_offers && g_made_extra + config().code_step <= config().code_extra_max) {
                 offers = 0;
                 g_made_extra = g_cfg.opt_made_bytes - allowed + config().code_step;
                 if (config().log) std::fprintf(stderr, "[opt] code made grows to %zu bytes (chunk %p is hot)\n", allowed + g_made_extra, static_cast<const void*>(&chunk));
@@ -21383,7 +21396,7 @@ inline bool compile_admit(const BytecodeChunk& chunk, uint32_t pc, bool native) 
     if (g_cfg.opt_live_bytes >= config().code_budget + g_budget_extra) {
         uint32_t& offers = g_budget_offers[&chunk];
         if (offers < config().budget_offers) {
-            offers++;
+            offers += g_offer_weight;
             g_budget_pending = true;
             return false;
         }
@@ -21402,6 +21415,10 @@ inline bool compile_admit(const BytecodeChunk& chunk, uint32_t pc, bool native) 
 
 // The front half: the graph, built on this thread (retrying without a call site that turns out to need a step). False when refused (logged).
 inline bool compile_build(CompileJob& j, const Frame* peek, bool defer) {
+    // No collection while the graph is built: the functions it reads out of the call sites' records are weak there (BytecodeChunk::prune_call_sites) until
+    // the job holds them, and a collection would let go of one the graph has taken.
+    Collector::begin_no_collect();
+    struct Resume { ~Resume() { Collector::end_no_collect(); } } resume;
     if (j.chunk->ic_feedback && j.chunk->ic_feedback->deopt) j.built_deaths = static_cast<const Avoid*>(j.chunk->ic_feedback->deopt.get())->deaths;
     for (;; j.attempt++) {
         j.b.reset();
@@ -21443,6 +21460,7 @@ inline void compile_back(CompileJob& j) {
         j.em->set_native(j.native ? &j.ninfo : nullptr);
         if (!j.em->emit(j.bytes, j.entries)) j.result = CompileJob::kCodegen;
         else if (!map_code(j.bytes, j.code_mem, j.code_size, j.code_start)) j.code_mem = nullptr;   // (install maps it then)
+        j.code_len = j.bytes.size();
         // The emitter and the bulk of the graph go now, with what the install needs taken out first (kept whole where the install logs or dumps).
         static const bool keep = [] { const char* e = std::getenv("QUANTA_OPT_KEEP_GRAPH"); return e && e[0] == '1'; }();
         if (j.result == CompileJob::kOk && !keep && !config().log && config().bin_dir.empty()) {
@@ -21456,6 +21474,10 @@ inline void compile_back(CompileJob& j) {
             j.guard_origins = std::move(j.em->guard_origins);
             j.em.reset();
             g.release_bulk();
+            // The builder's own tables (and, once the code is in its pages, the bytes it was emitted into) are read by nothing after this: a job can wait
+            // a long time for the call that takes it, and many wait for good (a loop or a function that was hot once).
+            j.b.reset();
+            if (j.code_mem && !config().log) std::vector<uint8_t>().swap(j.bytes);
             j.slim = true;
         }
     }
@@ -21492,6 +21514,7 @@ inline bool compile_install(CompileJob& j, JitCode::OptUnit& unit) {
     std::vector<EpochSiteOut> esites = j.slim ? std::move(j.esites) : j.em->epoch_sites();
     // (One pass that keeps the ones that hold: erasing each one that does not, in place, moved the rest of the list down every time.)
     if (!j.code_mem && !map_code(bytes, j.code_mem, j.code_size, j.code_start)) { j.code_mem = nullptr; return false; }
+    if (!j.code_len) j.code_len = bytes.size();
     std::erase_if(esites, [&](const EpochSiteOut& e) {
         if (epoch_site_holds(e.kind, e.expect)) return false;
         epoch_site_jump(j.code_start + e.off, e.off, e.target);
@@ -21504,13 +21527,13 @@ inline bool compile_install(CompileJob& j, JitCode::OptUnit& unit) {
     j.code_mem = nullptr;           // (the unit's now, or given back by seal_code)
     if (!seal_code(mem, size)) return false;
     epoch_sites_add(mem, start, esites);
-    fault_sites_add(mem, start, fsites, bytes.size());
+    fault_sites_add(mem, start, fsites, j.code_len);
     if (perfmap::enabled()) {
         const Function* owner = j.owner;
         // (A native thunk is named for the callee it stands for.)
         const BytecodeChunk* named = j.chunk;
         if (j.native && g.funcs.size() > 1 && g.funcs[1].fnp) { owner = g.funcs[1].fnp; if (g.funcs[1].chunk) named = g.funcs[1].chunk; }
-        perfmap::note(start, bytes.size(), j.native ? "opt-native" : "opt", owner ? owner->get_name().c_str() : (j.has_peek ? "(top level)" : nullptr), named, pc);
+        perfmap::note(start, j.code_len, j.native ? "opt-native" : "opt", owner ? owner->get_name().c_str() : (j.has_peek ? "(top level)" : nullptr), named, pc);
     }
     g_cfg.opt_live_bytes += size;
     g_cfg.opt_made_bytes += size;
@@ -21519,7 +21542,7 @@ inline bool compile_install(CompileJob& j, JitCode::OptUnit& unit) {
     unit.rt->poll_word = Heap::poll_word_addr();      // (installed on the thread that runs it)
     unit.mem = mem;
     unit.mem_size = size;
-    unit.code_bytes = bytes.size();
+    unit.code_bytes = j.code_len;
     unit.base = start;
     unit.entry = reinterpret_cast<decltype(unit.entry)>(start);
     if (j.native) { unit.native_off = j.slim ? j.native_off : j.em->native_entry_off(); unit.native_slim_off = j.slim ? j.native_slim_off : j.em->native_slim_off(); }
@@ -21612,6 +21635,9 @@ inline bool compile(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, 
     if (native) j.ninfo = *native;
     j.owner = peek ? peek->owner : nullptr;
     j.has_peek = peek != nullptr;
+    // (and none until the unit holds what the graph names: see compile_build)
+    Collector::begin_no_collect();
+    struct Resume { ~Resume() { Collector::end_no_collect(); } } resume;
     if (!compile_build(j, peek, false)) return false;
     compile_back(j);
     if (j.result != CompileJob::kOk) { compile_refused(j); return false; }
@@ -21843,6 +21869,57 @@ inline void forget_compiles() {
     compile_quiesce();
     for (auto it = g_pending_compiles.begin(); it != g_pending_compiles.end();) {
         if (std::get<2>(it->first)) { ++it; continue; }
+        compile_dispose(std::move(it->second));
+        it = g_pending_compiles.erase(it);
+    }
+}
+
+// The end of a major collection: a build that finished and that its loop or function never came back for goes. It holds its code's pages, the graph's
+// tables that the install reads, and roots for what the graph names, and nothing else lets it go: a loop that ran hot once at startup (the way a page's
+// setup runs) is never entered again. One is kept for QUANTA_OPT_UNTAKEN_MS (2 s) after it is found done, so a function called now and then still takes its
+// own; one dropped is asked for again if its code gets hot again, and a chunk whose build was dropped once keeps its next one until it is taken. (Looked at
+// when a collection starts, at most every quarter of a second.)
+inline void drop_untaken_compiles() {
+    if (g_pending_compiles_gone || g_pending_compiles.empty()) return;
+    static const bool off = [] { const char* e = std::getenv("QUANTA_OPT_KEEP_UNTAKEN"); return e && e[0] == '1'; }();
+    if (off) return;
+    static const long keep_ms = [] { const char* e = std::getenv("QUANTA_OPT_UNTAKEN_MS"); return e ? std::atol(e) : 2000l; }();
+    static thread_local std::chrono::steady_clock::time_point last{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::milliseconds(250)) return;
+    last = now;
+    for (auto it = g_pending_compiles.begin(); it != g_pending_compiles.end();) {
+        CompileJob& j = *it->second;
+        if (std::get<2>(it->first) || j.state.load(std::memory_order_acquire) != 2 || j.chunk->opt_kept_build) { ++it; continue; }
+        if (j.done_seen == std::chrono::steady_clock::time_point{}) { j.done_seen = now; ++it; continue; }
+        if (now - j.done_seen < std::chrono::milliseconds(keep_ms)) { ++it; continue; }
+        j.chunk->opt_kept_build = true;
+        compile_dispose(std::move(it->second));
+        it = g_pending_compiles.erase(it);
+    }
+}
+
+// A finished build that waits for its call names the functions and objects its code was made for, and rooted them (CompileJob::held) until the call took it:
+// a loop that ran hot once, in a closure of a library's one run (a compiler's pass over one file, say), kept that run's closures and everything they reached
+// alive for good, one run more with each build. So a build that is done holds them weakly: each collection, before its roots are scanned, lets go of the roots
+// of the builds that are done (weaken_done_compiles), and once marking is over, one that names a cell the marking did not reach goes (drop_dead_compiles):
+// its code was made for a function nobody can call again. A build still queued or running keeps its roots, since the compile thread reads its graph.
+inline void weaken_done_compiles() {
+    if (g_pending_compiles_gone || g_pending_compiles.empty()) return;
+    for (auto& [key, jp] : g_pending_compiles)
+        if (jp->root && jp->state.load(std::memory_order_acquire) == 2) jp->root.reset();
+}
+inline void drop_dead_compiles(bool (*alive)(const void*)) {
+    if (g_pending_compiles_gone || g_pending_compiles.empty()) return;
+    for (auto it = g_pending_compiles.begin(); it != g_pending_compiles.end();) {
+        CompileJob& j = *it->second;
+        if (j.root || j.state.load(std::memory_order_acquire) != 2) { ++it; continue; }
+        bool dead = false;
+        for (const Value& v : j.held) {
+            const void* p = v.is_object() ? static_cast<const void*>(v.as_object()) : v.is_function() ? static_cast<const void*>(v.as_function()) : nullptr;
+            if (p && !alive(p)) { dead = true; break; }
+        }
+        if (!dead) { ++it; continue; }
         compile_dispose(std::move(it->second));
         it = g_pending_compiles.erase(it);
     }

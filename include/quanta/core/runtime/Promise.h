@@ -43,6 +43,10 @@ private:
     // Everything that can settle it reaches it by an edge the collector sees (resolve and reject of its constructor, or the
     // async function it is the result of): an async function that waits for it need not be a root.
     bool settlers_traced_ = false;
+    // The AlreadyResolved flag of the resolving functions its constructor made (there is one such pair per promise): kept here, in the padding
+    // before value_, rather than in a shared allocation the two functions' captures held, which also made each capture too large for
+    // std::function to keep in itself.
+    bool ctor_resolved_ = false;
     Value value_;
     std::vector<ThenRecord> then_records_;
     Context* context_;
@@ -97,9 +101,16 @@ public:
     // The promise has someone waiting on it that the engine does not know of (the host's): its rejection is
     // not reported as unhandled, and attaching a reaction later reports nothing either.
     void mark_handled();
+    // The constructor's resolve or reject was called: true the first time only.
+    bool take_ctor_resolution() { if (ctor_resolved_) return false; ctor_resolved_ = true; return true; }
 
 private:
     void execute_handlers();
+public:
+    // A reaction job that EventLoop::queue_reaction queued: vals are the promise, its fulfill and reject handlers, the derived promise and the
+    // settled value; settled is 1 for fulfilled, 2 for rejected.
+    static void run_reaction(Context* ctx, uint8_t settled, const Value* vals);
+private:
 };
 
 // get_type()-based replacement for dynamic_cast<Promise*> -- see as_function() in Object.h.
