@@ -3154,6 +3154,7 @@ inline thread_local std::unordered_map<JitCode*, const BytecodeChunk*> g_opt_cod
 
 inline void epoch_sites_forget(void* mem);
 
+inline void forget_call_ics_in_thunks(const JitCode::OptUnit& u) noexcept;
 void free_code(JitCode* c) noexcept {
     if (!c) return;
     g_opt_codes.erase(c);
@@ -3163,6 +3164,9 @@ void free_code(JitCode* c) noexcept {
     }
     for (auto& u : c->opt_units) {
         if (!u.mem) continue;      // (given back by the reclaim pass)
+        // (as opt_unit_release: the caches of the unit's call sites are named by the lists of the thunks they were bound to, which would be left
+        // pointing at freed memory)
+        if (!u.call_ics.empty() && c->owner_thread == &g_thread_marker) forget_call_ics_in_thunks(u);
         epoch_sites_forget(u.mem);
         release_code(u.mem, u.mem_size);
         g_cfg.mapped_bytes -= u.mem_size;
@@ -3354,6 +3358,14 @@ void forget_code_ways(const BytecodeChunk* chunk) noexcept {
 inline void forget_pending_thunk_compile(const BytecodeChunk* chunk);
 inline NativeThunkFront& native_thunk_front_slot(uint64_t key) noexcept { return g_native_thunk_front[((key >> 4) ^ (key >> 12)) & 255]; }
 inline NativeThunk* native_thunk_make(Frame& caller, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, bool construct);
+// The caches of a unit's call sites leave the lists of the thunks they were bound to, before the unit's code and caches go.
+inline void forget_call_ics_in_thunks(const JitCode::OptUnit& u) noexcept {
+    for (auto& [key, nt] : g_native_thunks)
+        if (nt) std::erase_if(nt->ics, [&](const std::pair<JitCallIC*, int>& pr) {
+            for (const auto& c : u.call_ics) if (c.get() == pr.first) return true;
+            return false;
+        });
+}
 // A thunk roots the functions it stands on. Those of a heap being retired are dead, and so is the thunk: nothing can call it again.
 inline void forget_thunks_of(const Heap* heap) noexcept {
     for (auto it = g_native_thunks.begin(); it != g_native_thunks.end();) {
@@ -3759,14 +3771,8 @@ std::set<std::pair<const BytecodeChunk*, uint32_t>>& opt_refused() {
 // the memory of every unit that nothing enters is freed, unless a word on a stack says that something is still running in it (a return address into its code: an activation
 // that called out, a suspended fiber). A function whose unit was given up is offered to the tier again when it runs again.
 void opt_unit_release(JitCode::OptUnit& u) {
-    if (!u.call_ics.empty()) {
-        // (The caches of this unit's call sites are named by the lists of the thunks they were bound to.)
-        for (auto& [key, nt] : g_native_thunks)
-            if (nt) std::erase_if(nt->ics, [&](const std::pair<JitCallIC*, int>& pr) {
-                for (const auto& c : u.call_ics) if (c.get() == pr.first) return true;
-                return false;
-            });
-    }
+    // (The caches of this unit's call sites are named by the lists of the thunks they were bound to.)
+    if (!u.call_ics.empty()) forget_call_ics_in_thunks(u);
     epoch_sites_forget(u.mem);
     release_code(u.mem, u.mem_size);
     g_cfg.mapped_bytes -= u.mem_size;

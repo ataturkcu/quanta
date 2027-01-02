@@ -10984,8 +10984,9 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_defineown(VM::Frame* f, uint64_t obj_bi
         return Value();
     });
 }
-// A string a unit walks by byte (K::StrLen, K::StrElem) that is made of pieces, or whose bytes have not been looked at: flattened and looked at. 1 when
-// it is now flat and all single bytes. (Flattening writes the string's own buffer: nothing on the heap moves or is collected.)
+// A string a unit walks by byte (K::StrLen, K::StrElem) that is made of pieces, or whose bytes have not been looked at: flattened and looked at. The
+// string itself when it is now flat and all single bytes, else 0: the caller's register for it may be a scratch one that the call takes, so it is put back
+// from the answer. (Flattening writes the string's own buffer: nothing on the heap moves or is collected.)
 // The tagged one-character string of byte `c` (below 128), made if it has not been: 0 when it cannot be had.
 inline QUANTA_JIT_ABI uint64_t helper_single_char(uint64_t c) noexcept {
     const String* s = String::single_char(static_cast<unsigned char>(c));
@@ -10993,7 +10994,7 @@ inline QUANTA_JIT_ABI uint64_t helper_single_char(uint64_t c) noexcept {
 }
 inline QUANTA_JIT_ABI uint64_t helper_str_prepare(const String* s) noexcept {
     (void)s->str();         // (flattens a string made of pieces, and only such a one)
-    return s->is_ascii() ? 1 : 0;
+    return s->is_ascii() ? reinterpret_cast<uint64_t>(s) : 0;
 }
 inline QUANTA_JIT_ABI uint64_t helper_rt_typeof(VM::Frame* f, uint64_t v, uint64_t, uint64_t) noexcept {
     (void)f;   // typeof cannot throw or run script
@@ -20232,6 +20233,7 @@ inline void Emitter::emit_node(int32_t id) {
                 restore_live(bytes);
                 a_.test(RAX, RAX);
                 a_.jcc(CC_E, *dl);
+                if (o != RAX) a_.mov(o, RAX);      // (the string: `o` may be a scratch register the call did not keep)
                 a_.jmp(check);
             });
         }
