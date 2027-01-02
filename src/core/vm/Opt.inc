@@ -21345,6 +21345,8 @@ inline void Graph::capture_thread() {
 }
 
 inline thread_local bool g_budget_pending = false;     // the last compile was turned down for the code budget only: the chunk is offered again later
+// How many calls the offer being made stands for (opt_fn_enter: a function turned down for the budget is offered again after that many calls, not at the next one).
+inline thread_local uint32_t g_offer_weight = 1;
 inline thread_local bool g_compile_pending = false;    // the last offer found (or left) the chunk's compile running on the compile thread: offer it again soon
 
 // Whether a compile may start now (the bisecting limits, the code budgets).
@@ -21370,7 +21372,8 @@ inline bool compile_admit(const BytecodeChunk& chunk, uint32_t pc, bool native) 
         static thread_local std::unordered_map<const BytecodeChunk*, uint32_t> g_made_offers;
         if (g_cfg.opt_made_bytes >= allowed + g_made_extra && config().made_offers) {
             uint32_t& offers = g_made_offers[&chunk];
-            if (++offers >= config().made_offers && g_made_extra + config().code_step <= config().code_extra_max) {
+            offers += g_offer_weight;
+            if (offers >= config().made_offers && g_made_extra + config().code_step <= config().code_extra_max) {
                 offers = 0;
                 g_made_extra = g_cfg.opt_made_bytes - allowed + config().code_step;
                 if (config().log) std::fprintf(stderr, "[opt] code made grows to %zu bytes (chunk %p is hot)\n", allowed + g_made_extra, static_cast<const void*>(&chunk));
@@ -21387,7 +21390,7 @@ inline bool compile_admit(const BytecodeChunk& chunk, uint32_t pc, bool native) 
     if (g_cfg.opt_live_bytes >= config().code_budget + g_budget_extra) {
         uint32_t& offers = g_budget_offers[&chunk];
         if (offers < config().budget_offers) {
-            offers++;
+            offers += g_offer_weight;
             g_budget_pending = true;
             return false;
         }

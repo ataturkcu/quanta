@@ -1316,6 +1316,8 @@ struct BytecodeChunk {
     // alternative is a nested interpreter loop. entry_too_small: the tier declined for that reason alone.
     mutable bool unit_callee : 1 = false;
     mutable bool entry_too_small : 1 = false;
+    // The optimizing tier turned the function's entry down for the code budget only: it is offered again after a number of calls (Jit.inc, opt_fn_enter).
+    mutable bool opt_budget_wait : 1 = false;
     // The optimizing tier dropped a finished build of this chunk that nobody took (Opt.inc, drop_untaken_compiles): the next one is kept until it is.
     mutable bool opt_kept_build : 1 = false;
     // It is in the list of chunks whose call sites have recorded functions (note_call_sites_used, prune_call_sites).

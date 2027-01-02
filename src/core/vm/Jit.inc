@@ -5617,12 +5617,22 @@ int opt_fn_enter(Frame& f) {
     if (chunk.opt_calls < opt::config().entry_compile_at) { chunk.opt_calls = entry_call_weight(chunk, chunk.opt_calls); return 0; }
     if (opt_refused().count({&chunk, 0})) { opt_entry_settled(chunk, 2); return 0; }
     if (!entry_depth_ok()) return 0;
+    // A function turned down for the code budget only is offered again after QUANTA_OPT_REOFFER_CALLS calls, the offer standing for them all (the budget
+    // grows for a chunk by its offers), instead of at every call: TypeScript's run made four and a half million offers that were turned down, each a trip
+    // through the tier's bookkeeping, and a page's library code more than a hundred thousand a second.
+    static const uint32_t reoffer = [] { const char* e = std::getenv("QUANTA_OPT_REOFFER_CALLS"); return std::clamp<uint32_t>(e ? static_cast<uint32_t>(std::atoi(e)) : 64u, 1u, opt::config().entry_compile_at); }();
+    opt::g_offer_weight = chunk.opt_budget_wait ? reoffer : 1;
     const int r = opt_osr(f, 0, f.acc);
+    opt::g_offer_weight = 1;
     if (JitCode* jc = chunk.jit.get()) {
         for (auto& u : jc->opt_units)
-            for (auto& e : u.entries) if (e.first == 0) { opt_entry_settled(chunk, 3); return r; }
+            for (auto& e : u.entries) if (e.first == 0) { chunk.opt_budget_wait = false; opt_entry_settled(chunk, 3); return r; }
     }
-    if (opt_refused().count({&chunk, 0})) opt_entry_settled(chunk, 2);
+    if (opt_refused().count({&chunk, 0})) { chunk.opt_budget_wait = false; opt_entry_settled(chunk, 2); return r; }
+    if (opt::g_budget_pending && reoffer > 1) {
+        chunk.opt_budget_wait = true;
+        chunk.opt_calls = static_cast<uint16_t>(opt::config().entry_compile_at - reoffer);
+    }
     return r;
 }
 #else
