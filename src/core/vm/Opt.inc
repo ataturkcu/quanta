@@ -29,18 +29,40 @@ enum class Rep : uint8_t { None, Tagged, F64, I32, Bool, Ptr };
 // block names a few dozen of them, so that was blocks x variables ints: the largest single part of a large build (TypeScript: tens of megabytes in one graph).
 // An open-addressed table of the variables the block has defined or looked up, empty until the first: what is absent reads as kUnset, as an unfilled entry did.
 class DefMap {
+    // Variables below kDenseMax are kept in a plain array indexed by the variable, grown to the highest one written (what a block of a unit without
+    // large inlined callees needs: a few dozen entries, read at every use of a variable). The first variable at or past it turns the map into an
+    // open-addressed table, whose size follows the variables the block names rather than the variables of the unit.
+    static constexpr uint32_t kDenseMax = 256;
     struct E { uint32_t k; int32_t v; };     // k: the variable + 1, 0 for an empty entry
+    std::vector<int32_t> d_;
     std::vector<E> t_;
     uint32_t n_ = 0;
+    bool sparse_ = false;
     static uint32_t hash(uint32_t v) { return (v + 1) * 0x9E3779B1u; }
     void grow() {
         std::vector<E> old = std::move(t_);
         t_.assign(old.empty() ? 8 : old.size() * 2, E{0, 0});
         n_ = 0;
-        for (const E& e : old) if (e.k) set(e.k - 1, e.v);
+        for (const E& e : old) if (e.k) set_sparse(e.k - 1, e.v);
+    }
+    void to_sparse() {
+        sparse_ = true;
+        std::vector<int32_t> d = std::move(d_);
+        d_ = {};
+        for (uint32_t i = 0; i < d.size(); i++) if (d[i] != kUnset) set_sparse(i, d[i]);
+    }
+    void set_sparse(uint32_t v, int32_t d) {
+        if ((n_ + 1) * 4 > t_.size() * 3) grow();
+        const uint32_t mask = static_cast<uint32_t>(t_.size()) - 1;
+        for (uint32_t i = hash(v) >> 7 & mask;; i = (i + 1) & mask) {
+            E& e = t_[i];
+            if (e.k == v + 1) { e.v = d; return; }
+            if (!e.k) { e.k = v + 1; e.v = d; n_++; return; }
+        }
     }
 public:
     int32_t get(uint32_t v) const {
+        if (!sparse_) return v < d_.size() ? d_[v] : kUnset;
         if (t_.empty()) return kUnset;
         const uint32_t mask = static_cast<uint32_t>(t_.size()) - 1;
         for (uint32_t i = hash(v) >> 7 & mask;; i = (i + 1) & mask) {
@@ -50,13 +72,15 @@ public:
         }
     }
     void set(uint32_t v, int32_t d) {
-        if ((n_ + 1) * 4 > t_.size() * 3) grow();
-        const uint32_t mask = static_cast<uint32_t>(t_.size()) - 1;
-        for (uint32_t i = hash(v) >> 7 & mask;; i = (i + 1) & mask) {
-            E& e = t_[i];
-            if (e.k == v + 1) { e.v = d; return; }
-            if (!e.k) { e.k = v + 1; e.v = d; n_++; return; }
+        if (!sparse_) {
+            if (v < kDenseMax) {
+                if (v >= d_.size()) d_.resize(v + 1, kUnset);
+                d_[v] = d;
+                return;
+            }
+            to_sparse();
         }
+        set_sparse(v, d);
     }
 };
 
