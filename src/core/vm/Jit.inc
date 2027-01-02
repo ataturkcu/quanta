@@ -420,8 +420,17 @@ void init_once() {
 #if defined(__linux__) && defined(__x86_64__)
     if (std::getenv("QUANTA_PROF")) prof::start();
 #endif
+    // On Linux x86-64 the baseline JIT is off unless QUANTA_JIT=1. With the optimizing tier taking every loop and hot function first, what it was left with
+    // ran no faster than the interpreter there: Octane's fifteen scores within 3% of it with it off (most a little higher), and the library code of a page (a
+    // compiler, a formatter, a PDF writer run in turns) faster without it, for the 12 MB of code and the compile's buffers it held. With the optimizing tier
+    // off as well it added nothing either: Richards 1945 with it, 1792 without; TypeScript 16518, 19008 without. Elsewhere (AArch64, Windows) it has not been
+    // measured, and it stays on unless QUANTA_JIT=0.
     const char* e = std::getenv("QUANTA_JIT");
-    g_cfg.enabled = !(e && (e[0] == '0'));
+#if defined(__linux__) && defined(__x86_64__)
+    g_cfg.enabled = e && e[0] == '1';
+#else
+    g_cfg.enabled = !(e && e[0] == '0');
+#endif
     g_cfg.opt = true;       // the optimizing tier is on unless QUANTA_OPT=0
     if (const char* o = std::getenv("QUANTA_OPT")) g_cfg.opt = o[0] != '0';
     if (const char* l = std::getenv("QUANTA_JIT_LOG")) g_cfg.log = l[0] && l[0] != '0';
